@@ -30,14 +30,7 @@ class OpenCodeAttachments(WorkspaceAttachmentStaging):
             if not image:
                 manifest_lines.append(self._attachment_manifest_line(attachment))
 
-        if manifest_lines:
-            manifest_text = self._attachment_manifest_text(manifest_lines, product_name="OpenCode")
-            if parts and parts[0]["type"] == "text":
-                parts[0]["text"] = ("%s\n\n%s" % (parts[0]["text"], manifest_text)).strip()
-            else:
-                parts.insert(0, {"type": "text", "text": manifest_text})
-
-        return parts
+        return self._parts_with_manifest(parts, manifest_lines, product_name="OpenCode")
 
     def _file_part(self, *, attachment, local_path):
         path = os.path.realpath(os.path.expanduser(local_path))

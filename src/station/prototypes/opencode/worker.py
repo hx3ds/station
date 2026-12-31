@@ -4,7 +4,7 @@ import asyncio
 from station import logger
 from station.prototypes.boundary import ext_int, ext_str
 from station.prototypes.bridge_worker import PrototypeBridgeWorker
-from station.prototypes.chat_history import list_started_chats, load_session_id, save_session_id
+from station.prototypes.chat_history import load_session_id, save_session_id
 from station.prototypes.transcript import TurnTranscript, turn_reply_to
 from station.timeouts import turn_timeout_s, wait
 
@@ -19,29 +19,19 @@ class OpenCodeWorker(PrototypeBridgeWorker):
         return "OpenCode bridge error: %s" % error
 
     async def _each_saved_session(self):
-        for chat in list_started_chats(self.storage_dir):
-            acct_id = chat.get("acct_id") or ""
-            chat_id = chat.get("chat_id") or ""
+        for acct_id, chat_id in self._started_chat_ids():
             session_id = load_session_id(self.storage_dir, acct_id, chat_id)
-            if acct_id and chat_id and session_id:
+            if session_id:
                 yield acct_id, chat_id, session_id
 
     async def _halt_sessions(self):
-        gateway = self._gateway
-        if gateway is None:
-            return
-        async for acct_id, chat_id, session_id in self._each_saved_session():
-            try:
-                await gateway.session_abort(session_id)
-            except Exception as e:
-                logger.error(
-                    "OpenCode halt failed model_id=%s acct_id=%s chat_id=%s error=%s",
-                    self.model_id,
-                    acct_id,
-                    chat_id,
-                    e,
-                    exc_info=e,
-                )
+        async def halt(gateway, acct_id, chat_id):
+            session_id = load_session_id(self.storage_dir, acct_id, chat_id)
+            if not session_id:
+                return
+            await gateway.session_abort(session_id)
+
+        await self._apply_started_chats(halt, fail_label="OpenCode halt")
 
     async def _resume_sessions(self):
         gateway = self._gateway
@@ -160,6 +150,7 @@ class OpenCodeWorker(PrototypeBridgeWorker):
         if gateway is None or not session_id:
             return
         await self._interrupt_backend(session_id=session_id, chat_id=chat_id, acct_id=acct_id)
+        await gateway.session_delete(session_id)
         gateway.unbind_session(session_id)
 
     async def _ensure_chat_session(self, *, gateway, state, acct_id, chat_id):

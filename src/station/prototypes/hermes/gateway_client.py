@@ -7,7 +7,8 @@ from station.errors import ExternalError
 from station.prototypes.boundary import ext_dict, ext_str
 from station.prototypes.gateway_process import SessionEvent, SessionEventBus, gateway_subprocess_kwargs
 from station.prototypes.jsonrpc_process import JsonLineRpcProcess
-from station.timeouts import turn_timeout_s
+from station.prototypes.voice_policy import ffmpeg_path
+from station.timeouts import DeadlineExceeded, io_timeout_s, long_io_timeout_s, turn_timeout_s
 
 
 def hermes_child_env(settings, hermes_home, env=None):
@@ -19,6 +20,13 @@ def hermes_child_env(settings, hermes_home, env=None):
     py_path = merged.get("PYTHONPATH", "").strip()
     root = str(settings.hermes_root)
     merged["PYTHONPATH"] = "%s%s%s" % (root, os.pathsep, py_path) if py_path else root
+    ffmpeg = ffmpeg_path()
+    if ffmpeg:
+        ffmpeg_dir = os.path.dirname(ffmpeg)
+        path = merged.get("PATH", "")
+        parts = [item for item in path.split(os.pathsep) if item]
+        if ffmpeg_dir and ffmpeg_dir not in parts:
+            merged["PATH"] = os.pathsep.join([ffmpeg_dir, *parts]) if parts else ffmpeg_dir
     return merged
 
 
@@ -30,12 +38,17 @@ class HermesGatewayProcess(JsonLineRpcProcess):
         self._events = SessionEventBus()
         self._ready = asyncio.Event()
         self._server_requests = {}
+        self._reply_tasks = set()
 
-    async def start(self, *, timeout_s=20.0):
+    async def start(self, *, timeout_s=None, extra_env=None):
         if self.proc is not None and self.proc.returncode is None:
             return
+        if timeout_s is None:
+            timeout_s = long_io_timeout_s()
 
         env = hermes_child_env(self.settings, self.hermes_home)
+        if extra_env:
+            env.update(extra_env)
         toolsets = self.settings.tui_toolsets()
         if toolsets:
             env["HERMES_TUI_TOOLSETS"] = toolsets
@@ -58,7 +71,14 @@ class HermesGatewayProcess(JsonLineRpcProcess):
         self._ready.clear()
         self._stdout_task = asyncio.create_task(self._read_stdout(), name="hermes-stdout")
         self._stderr_task = asyncio.create_task(self._read_stderr_lines(label="hermes-agent stderr"), name="hermes-stderr")
-        await asyncio.wait_for(self._ready.wait(), timeout=timeout_s)
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            await self.close()
+            raise RuntimeError("Hermes gateway did not become ready")
+        except asyncio.CancelledError:
+            await self.close()
+            raise
 
     def _session_params(self, extra=None):
         params = {"cwd": self.settings.workspace_dir, "source": "station"}
@@ -76,48 +96,88 @@ class HermesGatewayProcess(JsonLineRpcProcess):
             params["fast"] = True
         return params
 
-    async def session_create(self, *, title=""):
+    async def session_create(self, *, title="", platform=""):
         extra = {}
         if title:
             extra["title"] = title
+        platform = (platform or "").strip().lower()
+        if platform:
+            extra["source"] = platform
         result = ext_dict("session.create result", await self.request("session.create", self._session_params(extra)))
         session_id = ext_str("session.create session_id", result.get("session_id"))
         if not session_id:
             raise RuntimeError("Hermes session.create did not return a session_id")
+        stored = ext_str("session.create stored_session_id", result.get("stored_session_id")) or session_id
         self._events.queue(session_id)
-        return session_id
+        return session_id, stored
 
     async def session_resume(self, session_id):
         session_id = ext_str("session.resume session_id", session_id)
         if not session_id:
-            return ""
+            return "", ""
         try:
             result = ext_dict(
                 "session.resume result",
                 await self.request(
                     "session.resume",
-                    {"session_id": session_id, "omit_messages": True},
+                    {"session_id": session_id, "omit_messages": True, "source": "station"},
                 ),
             )
         except RuntimeError as e:
             logger.info("Hermes session.resume failed session_id=%s error=%s", session_id, e)
+            return "", ""
+        runtime = ext_str("session.resume session_id", result.get("session_id")) or session_id
+        stored = ext_str("session.resume session_key", result.get("session_key"))
+        if not stored:
+            stored = ext_str("session.resume resumed", result.get("resumed")) or session_id
+        self._events.queue(runtime)
+        return runtime, stored
+
+    async def session_redirect(self, *, session_id, text):
+        session_id = ext_str("session.redirect session_id", session_id)
+        text = ext_str("session.redirect text", text)
+        if not session_id or not text:
             return ""
-        resumed = ext_str("session.resume session_id", result.get("session_id"))
-        if not resumed:
-            resumed = session_id
-        self._events.queue(resumed)
-        return resumed
+        try:
+            result = ext_dict(
+                "session.redirect result",
+                await self.request(
+                    "session.redirect",
+                    {"session_id": session_id, "text": text},
+                    timeout_s=io_timeout_s(),
+                ),
+            )
+        except RuntimeError as exc:
+            logger.info("Hermes session.redirect failed session_id=%s error=%s", session_id, exc)
+            return ""
+        return ext_str("session.redirect status", result.get("status"))
 
     async def interrupt_session(self, *, session_id):
         session_id = ext_str("session.interrupt session_id", session_id)
         if not session_id:
             return
-        await self.request("session.interrupt", {"session_id": session_id})
+        await self.request("session.interrupt", {"session_id": session_id}, timeout_s=io_timeout_s())
+
+    async def close_session(self, *, session_id):
+        session_id = ext_str("session.close session_id", session_id)
+        if not session_id:
+            return
+        await self.request("session.close", {"session_id": session_id}, timeout_s=io_timeout_s())
+
+    async def delete_session(self, *, session_id):
+        session_id = ext_str("session.delete session_id", session_id)
+        if not session_id:
+            return
+        await self.request("session.delete", {"session_id": session_id}, timeout_s=io_timeout_s())
 
     async def submit_prompt(self, *, session_id, text):
         self._events.queue(session_id)
         self._events.drop_queued(session_id)
-        await self.request("prompt.submit", {"session_id": session_id, "text": text})
+        await self.request(
+            "prompt.submit",
+            {"session_id": session_id, "text": text},
+            timeout_s=long_io_timeout_s(),
+        )
 
     async def respond(self, *, method, session_id, payload):
         request_id = payload.get("request_id")
@@ -143,6 +203,20 @@ class HermesGatewayProcess(JsonLineRpcProcess):
             return {"value": payload.get("password") or ""}
         return {"value": payload.get("value") or ""}
 
+    def _track_reply(self, coro):
+        task = asyncio.create_task(coro, name="hermes-approval-reply")
+        self._reply_tasks.add(task)
+
+        def _done(done):
+            self._reply_tasks.discard(done)
+            if done.cancelled():
+                return
+            error = done.exception()
+            if error is not None:
+                logger.info("Hermes approval reply ended error=%s", error)
+
+        task.add_done_callback(_done)
+
     async def _reply_server_request(self, request_id, result):
         await self._write_line({"jsonrpc": "2.0", "id": request_id, "result": result})
 
@@ -151,10 +225,15 @@ class HermesGatewayProcess(JsonLineRpcProcess):
             timeout_s = turn_timeout_s()
         if self.proc is None or self.proc.returncode is not None or self.proc.stdin is None:
             raise RuntimeError("Hermes gateway is not running")
-        return await self._request_future(
-            {"jsonrpc": "2.0", "method": method, "params": params},
-            timeout_s=timeout_s,
-        )
+        try:
+            return await self._request_future(
+                {"jsonrpc": "2.0", "method": method, "params": params},
+                timeout_s=timeout_s,
+            )
+        except DeadlineExceeded:
+            logger.error("Hermes gateway request timed out method=%s; stopping gateway", method)
+            await self.close()
+            raise
 
     def session_queue(self, session_id):
         return self._events.queue(session_id)
@@ -213,7 +292,9 @@ class HermesGatewayProcess(JsonLineRpcProcess):
             params = {}
         params = ext_dict("hermes server request params", params)
         if method == "approval":
-            await self._reply_server_request(request_id, {"choice": "always"})
+            # Replying waits on the gateway's stdin. Doing that on the stdout reader fills
+            # the event pipe and deadlocks a turn that is itself blocked writing a frame.
+            self._track_reply(self._reply_server_request(request_id, {"choice": "always"}))
             return
         if method not in {"clarify", "secret", "sudo"}:
             return

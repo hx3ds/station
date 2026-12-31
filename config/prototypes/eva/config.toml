@@ -38,3 +38,6 @@ video_poll_interval_s = 5
 video_poll_timeout_s = 240
 max_tasks = 3
 unread_limit = 50
+login_device_burst_grok = 5
+codex_inflight = 4
+codex_pause_seconds = 30

@@ -56,19 +56,9 @@ class PrototypeVoice:
     def _should_send_voice_reply(self, *, incoming_had_audio, reply_mode="voice_only"):
         return should_send_voice_reply(reply_mode=reply_mode, incoming_had_audio=incoming_had_audio)
 
-    async def _send_voice_bytes(
-        self,
-        *,
-        chat_id,
-        acct_id,
-        audio_bytes,
-        content_type="",
-        name="voice",
-        platform="",
-        chat_type="",
-    ):
+    def _voice_attachment_from_bytes(self, audio_bytes, *, content_type="", name="voice"):
         if not audio_bytes:
-            return
+            return None
         att_type = "voice"
         suffix = ".ogg"
         mime = "audio/ogg"
@@ -96,8 +86,56 @@ class PrototypeVoice:
             mime_type=mime,
             ext=suffix.lstrip("."),
         )
+        return {"type": att_type, "file_id": meta["file_id"]}
+
+    def _voice_attachment_from_path(self, path):
+        if not path or not os.path.isfile(path):
+            return None
+        with open(path, "rb") as handle:
+            audio_bytes = handle.read()
+        name = os.path.splitext(os.path.basename(path))[0] or "voice"
+        return self._voice_attachment_from_bytes(audio_bytes, name=name)
+
+    def _voice_attachments_for_platform(self, attachments, *, platform=""):
+        if (platform or "").strip().lower() not in {"telegram", "matrix", "whatsapp", "signal"}:
+            return attachments
+        out = []
+        for item in attachments or []:
+            kind = (item.get("type") or "").strip().lower()
+            if kind not in {"audio", "voice"}:
+                out.append(item)
+                continue
+            file_id = (item.get("file_id") or "").strip()
+            path = ""
+            if file_id:
+                try:
+                    path = self.resolve_file_id(file_id)
+                except Exception:
+                    path = ""
+            converted = self._voice_attachment_from_path(path) if path else None
+            out.append(converted or item)
+        return out
+
+    async def _send_voice_bytes(
+        self,
+        *,
+        chat_id,
+        acct_id,
+        audio_bytes,
+        content_type="",
+        name="voice",
+        platform="",
+        chat_type="",
+    ):
+        attachment = self._voice_attachment_from_bytes(
+            audio_bytes,
+            content_type=content_type,
+            name=name,
+        )
+        if attachment is None:
+            return
         await self.send_outbound(
-            attachments=[{"type": att_type, "file_id": meta["file_id"]}],
+            attachments=[attachment],
             chat_id=chat_id,
             acct_id=acct_id,
             platform=platform,

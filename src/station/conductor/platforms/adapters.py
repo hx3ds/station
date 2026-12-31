@@ -129,7 +129,7 @@ class TelegramAdapter(LocalPlatformAdapter):
                     return
             except Exception as e:
                 logger.error("unexpected where=telegram_webhook_keep acct_id=%s error=%s", acct_id, e, exc_info=e)
-            await asyncio.sleep(30)
+            await asyncio.sleep(self.io.webhook_check_seconds)
 
     async def poller_loop(self, acct_id: str) -> None:
         if self.io.webhook_active:

@@ -10,6 +10,8 @@ from station import logger
 from station.errors import ExternalError
 from station.gateway_processes import install_parent_death_signal
 from station.prototypes.boundary import ext_dict, ext_float, ext_list, ext_str
+from station.prototypes.commands import PrototypeCommands
+from station.prototypes.inbound import PrototypeInbound
 from station.runtime import values
 from station.timeouts import process_stop_timeout_s, DeadlineExceeded, wait
 
@@ -494,8 +496,8 @@ class PrototypeCli:
 
     async def _stop_chat(self, *, chat_id, acct_id):
         await self._stop_cli_tools()
-        await super()._stop_chat(chat_id=chat_id, acct_id=acct_id)
+        await PrototypeCommands._stop_chat(self, chat_id=chat_id, acct_id=acct_id)
 
     async def stop(self):
         await self._stop_cli_tools()
-        return await super().stop()
+        return await PrototypeInbound.stop(self)

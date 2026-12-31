@@ -30,7 +30,6 @@ class GrokRealtimeSession:
         push_audio_pcm_48k=None,
         on_transcript=None,
         on_tool=None,
-        on_fail=None,
         function_tools=None,
     ):
         self._token = access_token
@@ -42,17 +41,13 @@ class GrokRealtimeSession:
         self._push_audio_pcm_48k = push_audio_pcm_48k
         self._on_transcript = on_transcript
         self._on_tool = on_tool
-        self._on_fail = on_fail
         self._function_tools = function_tools
-        self._turn_state = None
         self._response_closed = False
         self._pending_tool_outputs = 0
         self._ws = None
         self._session = None
         self._reader_task = None
         self._session_ack = asyncio.Event()
-        self._buffer_cleared = asyncio.Event()
-        self._buffer_committed = asyncio.Event()
         self._send_lock = BoundedLock(where="grok realtime send")
         self._openai = "api.openai.com" in self._base_url
 
@@ -142,15 +137,6 @@ class GrokRealtimeSession:
         await self._send({"type": "session.update", "session": session_payload})
         await wait(self._session_ack.wait(), timeout, "grok realtime session.update ack")
 
-    async def begin_manual_audio(self):
-        self._buffer_cleared.clear()
-        await self._send({"type": "input_audio_buffer.clear"})
-        await wait(self._buffer_cleared.wait(), 5, "grok realtime input_audio_buffer.clear ack")
-        if self._openai:
-            await self._update_session({"audio": {"input": {"turn_detection": None}}})
-        else:
-            await self._update_session({"turn_detection": None})
-
     async def append_pcm_48k_mono(self, pcm_s16le_mono_48k):
         if not pcm_s16le_mono_48k:
             return
@@ -166,29 +152,6 @@ class GrokRealtimeSession:
                     "audio": base64.b64encode(chunk).decode("ascii"),
                 }
             )
-
-    async def commit_audio(self):
-        self._buffer_committed.clear()
-        await self._send({"type": "input_audio_buffer.commit"})
-        await wait(self._buffer_committed.wait(), 5, "grok realtime input_audio_buffer.commit ack")
-        await self._send({"type": "response.create"})
-        turn_detection = {
-            "type": "server_vad",
-            "threshold": 0.5,
-            "silence_duration_ms": 700,
-        }
-        if self._openai:
-            await self._update_session({"audio": {"input": {"turn_detection": turn_detection}}})
-        else:
-            await self._update_session({"turn_detection": turn_detection})
-
-    def begin_turn(self, state):
-        self._turn_state = state
-        self._response_closed = False
-        self._pending_tool_outputs = 0
-
-    def clear_turn_state(self):
-        self._turn_state = None
 
     def _user_parts(self, text, images=None):
         parts = []
@@ -259,7 +222,7 @@ class GrokRealtimeSession:
             output = json.dumps({"ok": False, "error": "unknown tool"})
         else:
             try:
-                output = await self._on_tool(name, arguments, self._turn_state)
+                output = await self._on_tool(name, arguments)
             except Exception as exc:
                 logger.error("grok realtime tool failed name=%s error=%s", name, exc)
                 output = json.dumps({"ok": False, "error": "tool failed"})
@@ -292,13 +255,6 @@ class GrokRealtimeSession:
         self._response_closed = False
         await self._send({"type": "response.create"})
 
-    async def _fail_turn(self):
-        state = self._turn_state
-        self._turn_state = None
-        if state is None or self._on_fail is None:
-            return
-        await self._on_fail(state)
-
     async def _emit_transcript(self, kind, text):
         cleaned = text.strip()
         if not cleaned or self._on_transcript is None:
@@ -315,12 +271,6 @@ class GrokRealtimeSession:
             etype = ext_str("realtime event type", etype)
         if etype in {"session.created", "session.updated"}:
             self._session_ack.set()
-            return
-        if etype == "input_audio_buffer.cleared":
-            self._buffer_cleared.set()
-            return
-        if etype == "input_audio_buffer.committed":
-            self._buffer_committed.set()
             return
         if etype == "conversation.item.input_audio_transcription.completed":
             text = ext_str("transcript", event.get("transcript"))
@@ -358,7 +308,6 @@ class GrokRealtimeSession:
             await self._continue_after_tools()
             return
         if etype == "error":
-            await self._fail_turn()
             logger.error("Grok realtime error event: %s", event)
             raise RuntimeError("Grok realtime error event: %s" % event)
 

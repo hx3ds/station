@@ -14,7 +14,7 @@ CONFIG_POLICY_HINT = (
     "Sokoyuku settings are optional and not required. "
     "Do not set model keys in environment variables."
 )
-CONFIG_COMMANDS = {"/key", "/model", "/provider", "/base_url", "/config", "/settings"}
+CONFIG_COMMANDS = {"/key", "/model", "/provider", "/config", "/settings"}
 
 
 def overlay_path(storage_dir):
@@ -124,9 +124,6 @@ class PrototypeModelConfig:
     def _config_provider_path(self):
         return "model.provider"
 
-    def _config_base_url_path(self):
-        return "local_llm.base_url"
-
     def _config_requires_key(self, settings):
         return False
 
@@ -154,15 +151,19 @@ class PrototypeModelConfig:
             return "%s saved. %s" % (label, SECRET_DELETE_HINT)
         return "%s saved." % label
 
-    async def _after_overlay_change(self):
+    async def _after_overlay_change(self, previous=None):
         self._settings = None
-        await self._restart_gateway()
+        restart = getattr(self, "_restart_gateway", None)
+        if getattr(self, "_gateway", None) is not None and callable(restart):
+            await restart()
+
+    async def _commit_overlay(self, path, value):
+        previous = self._settings
+        self._remember_overlay(path, value)
+        await self._after_overlay_change(previous=previous)
 
     async def _put_overlay_value(self, path, value):
-        overlay = self._config_overlay()
-        overlay_put(overlay, path, value)
-        save_overlay(self.storage_dir, overlay)
-        await self._after_overlay_change()
+        await self._commit_overlay(path, value)
 
     def _remember_overlay(self, path, value):
         overlay = self._config_overlay()
@@ -294,30 +295,6 @@ class PrototypeModelConfig:
                 platform=platform,
                 chat_type=chat_type)
             return True
-        if cmd == "/base_url":
-            value = args.strip()
-            if not value:
-                settings = self._config_settings()
-                await self.send_outbound(
-                    text="Base URL: %s\nUsage: %s <url>" % (
-                        copy_value(settings.local_llm_base_url or settings.base_url),
-                        copy_span("/base_url"),
-                    ),
-                    chat_id=chat_id,
-                    acct_id=acct_id,
-                    reply_to=reply_to,
-                    platform=platform,
-                    chat_type=chat_type)
-                return True
-            await self._put_overlay_value(self._config_base_url_path(), value)
-            await self.send_outbound(
-                text=self._config_saved_reply("Base URL %s" % copy_span(value)),
-                chat_id=chat_id,
-                acct_id=acct_id,
-                reply_to=reply_to,
-                platform=platform,
-                chat_type=chat_type)
-            return True
         raw = args.strip()
         if raw.lower() in {"reset", "clear", "default"}:
             clear_overlay(self.storage_dir)
@@ -353,7 +330,7 @@ class PrototypeModelConfig:
             "Provider: %s" % copy_value(_redact("model.provider", provider)),
             "API key: %s" % _redact(key_path, api_key),
             "Base URL: %s" % copy_value(_redact("base_url", base_url)),
-            "Commands: %s" % copy_commands("/help · /stop · /settings · /key · /model · /provider · /base_url · /config reset"),
+            "Commands: %s" % copy_commands("/help · /stop · /settings · /key · /model · /provider · /config reset"),
             "Or send an API key as a message.",
             CONFIG_POLICY_HINT,
             SECRET_DELETE_HINT,

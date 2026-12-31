@@ -26,6 +26,7 @@ PROVIDER_ENV_KEYS = {
     "groq_api_key": "GROQ_API_KEY",
     "xai_api_key": "XAI_API_KEY",
     "xai_base_url": "XAI_BASE_URL",
+    "minimax_api_key": "MINIMAX_API_KEY",
     "mistral_api_key": "MISTRAL_API_KEY",
     "google_api_key": "GOOGLE_API_KEY",
     "gemini_api_key": "GEMINI_API_KEY",
@@ -49,18 +50,12 @@ _PROXY_ENV_KEYS = (
 )
 
 
-def apply_local_provider_env(env, *, base_url=""):
+def ensure_loopback_no_proxy(env, extra_hosts=None):
     cleaned = dict(env)
-    for key in _PROXY_ENV_KEYS:
-        cleaned.pop(key, None)
     hosts = ["127.0.0.1", "localhost", "::1"]
-    text = (base_url or "").strip()
-    if text:
-        parsed = urlparse(text if "://" in text else "http://%s" % text)
-        if parsed.hostname:
-            hosts.append(parsed.hostname)
-            if parsed.port:
-                hosts.append("%s:%s" % (parsed.hostname, parsed.port))
+    for host in extra_hosts or []:
+        if host and host not in hosts:
+            hosts.append(host)
     existing = cleaned.get("NO_PROXY") or cleaned.get("no_proxy") or ""
     parts = [item.strip() for item in existing.split(",") if item.strip()]
     for host in hosts:
@@ -72,18 +67,19 @@ def apply_local_provider_env(env, *, base_url=""):
     return cleaned
 
 
-def bypass_loopback_proxy(env=None):
-    target = os.environ if env is None else env
-    hosts = ["127.0.0.1", "localhost", "::1"]
-    existing = target.get("NO_PROXY") or target.get("no_proxy") or ""
-    parts = [item.strip() for item in existing.split(",") if item.strip()]
-    for host in hosts:
-        if host not in parts:
-            parts.append(host)
-    no_proxy = ",".join(parts)
-    target["NO_PROXY"] = no_proxy
-    target["no_proxy"] = no_proxy
-    return target
+def apply_local_provider_env(env, *, base_url=""):
+    cleaned = dict(env)
+    for key in _PROXY_ENV_KEYS:
+        cleaned.pop(key, None)
+    extra = []
+    text = (base_url or "").strip()
+    if text:
+        parsed = urlparse(text if "://" in text else "http://%s" % text)
+        if parsed.hostname:
+            extra.append(parsed.hostname)
+            if parsed.port:
+                extra.append("%s:%s" % (parsed.hostname, parsed.port))
+    return ensure_loopback_no_proxy(cleaned, extra)
 
 
 def normalize_openai_base_url(url):
@@ -206,7 +202,9 @@ def resolve_local_llm(*, model, keys, local_llm, extra_env, provider, empty_prov
     )
     if not (provider or "").strip() and base_url and empty_provider:
         provider = empty_provider
-    uses = bool(base_url) or (provider or "").strip().lower() in LOCAL_LLM_PROVIDERS
+    kind = (provider or "").strip().lower()
+    # "custom" with no endpoint is the unconfigured placeholder, not a local server.
+    uses = bool(base_url) or (kind in LOCAL_LLM_PROVIDERS and kind != "custom")
     if uses:
         api_key = api_key or "local"
         extra_env.setdefault("LOCAL_LLM_API_KEY", api_key)

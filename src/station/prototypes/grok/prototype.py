@@ -1,11 +1,10 @@
-import asyncio
 import os
 
 from station import logger
 from station.errors import ExternalError
 from station.prototypes.copyfmt import copy_span, copy_value
-from station.prototypes.device_auth import format_device_login_start
-from station.prototypes.effort import effort_saved_text, effort_status_text, effort_usage, match_effort
+from station.prototypes.dependencies import require_ffmpeg_for_voice
+from station.prototypes.effort import PrototypeEffort
 from station.prototypes.gateway_lifecycle import PrototypeGateway
 from station.prototypes.model_config import (
     SECRET_DELETE_HINT,
@@ -18,24 +17,23 @@ from station.prototypes.model_config import (
 from station.prototypes.prototype import Prototype
 from station.prototypes.speech import PrototypeSpeech
 from station.prototypes.workspace import PrototypeWorkspace
+from station.prototypes.xai_usage import fetch_xai_usage_text
 from station.timeouts import long_io_timeout_s, wait
 
 from .attachments import GrokAttachments
+from .auth_flow import GrokCliAuthFlow
 from .client import (
     AUTH_HINT,
     GrokGateway,
-    grok_about,
+    require_unified_grok,
     list_grok_models,
-    parse_device_login,
-    parse_grok_about,
-    run_grok_login,
+    load_grok_oauth,
     run_grok_logout,
 )
 from .config import GrokLaunchSettings
 from .worker import GrokWorker
 
 GROK_EFFORTS = ("low", "medium", "high", "xhigh")
-_LOGIN_COMMANDS = "/help · /login · /logout · /usage · /models · /effort · /settings · /key"
 _MODEL_CALLBACK_MAX = 64
 _MODEL_BUTTONS_PER_PAGE = 10
 _MODEL_BUTTONS_PER_ROW = 2
@@ -93,8 +91,9 @@ def grok_model_list_text(*, current, page, page_count, too_long, last_page):
     return "\n".join(lines)
 
 
-class GrokPrototype(PrototypeModelConfig, PrototypeWorkspace, GrokWorker, GrokAttachments, PrototypeSpeech, PrototypeGateway, Prototype):
+class GrokPrototype(PrototypeEffort, PrototypeModelConfig, GrokCliAuthFlow, PrototypeWorkspace, GrokWorker, GrokAttachments, PrototypeSpeech, PrototypeGateway, Prototype):
     WORKSPACE_OVERRIDE_NAME = "grok_workspace"
+    effort_levels = GROK_EFFORTS
 
     def __init__(self, app, prototype_id, model_id, model_settings=None, *, config_file=None, secret_file=None):
         super().__init__(
@@ -107,7 +106,7 @@ class GrokPrototype(PrototypeModelConfig, PrototypeWorkspace, GrokWorker, GrokAt
         )
         self._init_gateway_lifecycle()
         self._init_bridge_worker(worker_name="grok-worker")
-        self._login_task = None
+        self._init_device_auth()
 
     def _gateway_label(self):
         return "Grok"
@@ -154,16 +153,10 @@ class GrokPrototype(PrototypeModelConfig, PrototypeWorkspace, GrokWorker, GrokAt
             SECRET_DELETE_HINT,
         ])
 
-    async def _start_body(self):
+    async def _check_dependencies(self):
         settings = self._build_settings()
-        if settings.command:
-            await self._ensure_gateway()
-        elif settings.api_key or settings.has_cached_login():
-            raise RuntimeError("grok is required on PATH, or set grok.command. Install the unified CLI (version 2.*).")
-        else:
-            self._settings = settings
-            logger.info("Grok bridge deferred model_id=%s reason=grok is not on PATH", self.model_id)
-        await Prototype._start_body(self)
+        await require_unified_grok(settings)
+        require_ffmpeg_for_voice(settings.voice_reply_mode)
 
     async def _start_gateway_locked(self):
         settings = self._build_settings()
@@ -179,32 +172,19 @@ class GrokPrototype(PrototypeModelConfig, PrototypeWorkspace, GrokWorker, GrokAt
         )
         return gateway
 
-    async def _after_overlay_change(self):
+    async def _after_overlay_change(self, previous=None):
         self._settings = None
         if self._gateway is not None:
             await self._restart_gateway()
 
-    def _effort_supported(self):
-        return True
+    def _effort_default_label(self):
+        return "(CLI default)"
 
     def _settings_extra_lines(self):
         lines = list(super()._settings_extra_lines())
         settings = self._build_settings()
         lines.append("Thinking effort: %s" % copy_value(settings.reasoning_effort))
         return lines
-
-    async def _effort_status(self, *, chat_id, acct_id):
-        settings = self._build_settings()
-        current = settings.reasoning_effort or "(CLI default)"
-        return effort_status_text(current, GROK_EFFORTS)
-
-    async def _effort_apply(self, level, *, chat_id, acct_id):
-        chosen = match_effort(level, GROK_EFFORTS)
-        if not chosen:
-            raise ExternalError(effort_usage(GROK_EFFORTS))
-        self._remember_overlay("model.reasoning_effort", chosen)
-        await self._restart_gateway()
-        return effort_saved_text(chosen)
 
     def _kind_help_commands(self):
         return [
@@ -303,7 +283,15 @@ class GrokPrototype(PrototypeModelConfig, PrototypeWorkspace, GrokWorker, GrokAt
         if cmd == "/start":
             return True
         if cmd == "/login":
-            await self._begin_device_login(
+            reply = await self._start_login(
+                chat_id=chat_id,
+                acct_id=acct_id,
+                reply_to=reply_to,
+                platform=platform,
+                chat_type=chat_type,
+            )
+            await self.send_outbound(
+                text=reply,
                 chat_id=chat_id,
                 acct_id=acct_id,
                 reply_to=reply_to,
@@ -340,93 +328,11 @@ class GrokPrototype(PrototypeModelConfig, PrototypeWorkspace, GrokWorker, GrokAt
         )
         return True
 
-    async def _begin_device_login(self, *, chat_id, acct_id, reply_to, platform, chat_type):
-        if self._login_task is not None and not self._login_task.done():
-            await self.send_outbound(
-                text="A Grok login is already running.",
-                chat_id=chat_id,
-                acct_id=acct_id,
-                reply_to=reply_to,
-                platform=platform,
-                chat_type=chat_type,
-            )
-            return
-        self._awaiting_secret_keys().discard((acct_id, chat_id))
-        self._drop_api_key()
-        settings = self._build_settings()
-        shown = {"url": "", "code": ""}
-
-        async def on_text(text):
-            url, code = parse_device_login(text)
-            if (url, code) == (shown["url"], shown["code"]):
-                return
-            if not url and not code:
-                return
-            shown["url"] = url or shown["url"]
-            shown["code"] = code or shown["code"]
-            await self.send_outbound(
-                text=format_device_login_start(
-                    title="Sign in to Grok (device login):",
-                    verification_uri=shown["url"],
-                    user_code=shown["code"],
-                    commands=_LOGIN_COMMANDS,
-                ),
-                chat_id=chat_id,
-                acct_id=acct_id,
-                reply_to=reply_to,
-                platform=platform,
-                chat_type=chat_type,
-            )
-
-        async def run():
-            try:
-                code, text = await run_grok_login(settings, on_text)
-            except Exception as exc:
-                logger.error("Grok login failed model_id=%s error=%s", self.model_id, exc, exc_info=exc)
-                await self.send_outbound(
-                    text="Grok login failed: %s" % exc,
-                    chat_id=chat_id,
-                    acct_id=acct_id,
-                    reply_to=reply_to,
-                    platform=platform,
-                    chat_type=chat_type,
-                )
-                return
-            if code != 0:
-                await self.send_outbound(
-                    text="Grok login failed.\n%s" % (text.strip() or "grok login --device-auth exited %s" % code),
-                    chat_id=chat_id,
-                    acct_id=acct_id,
-                    reply_to=reply_to,
-                    platform=platform,
-                    chat_type=chat_type,
-                )
-                return
-            try:
-                await self._restart_gateway()
-            except Exception as exc:
-                logger.error("Grok bridge restart after login failed model_id=%s error=%s", self.model_id, exc, exc_info=exc)
-                await self.send_outbound(
-                    text="Grok login saved, but the bridge did not start: %s" % exc,
-                    chat_id=chat_id,
-                    acct_id=acct_id,
-                    reply_to=reply_to,
-                    platform=platform,
-                    chat_type=chat_type,
-                )
-                return
-            await self.send_outbound(
-                text="Grok login saved.",
-                chat_id=chat_id,
-                acct_id=acct_id,
-                reply_to=reply_to,
-                platform=platform,
-                chat_type=chat_type,
-            )
-
-        self._login_task = asyncio.create_task(run())
+    async def _before_teardown_gateway(self):
+        await self._cancel_device_auth()
 
     async def _logout(self, *, chat_id, acct_id, reply_to, platform, chat_type):
+        await self._cancel_device_auth(acct_id=acct_id)
         self._drop_api_key()
         settings = self._build_settings()
         try:
@@ -462,27 +368,14 @@ class GrokPrototype(PrototypeModelConfig, PrototypeWorkspace, GrokWorker, GrokAt
             ])
         else:
             try:
-                about = await wait(grok_about(settings), long_io_timeout_s(), "grok about")
-            except (OSError, RuntimeError, TimeoutError) as exc:
-                logger.error("Grok usage failed model_id=%s error=%s", self.model_id, exc)
-                text = "Grok usage failed: %s" % exc
-            else:
-                lowered = about.lower()
-                if "not authenticated" in lowered or "not signed in" in lowered:
+                token, user_id = await load_grok_oauth(settings)
+                if not token:
                     text = "Sign in with %s to see the Grok subscription." % copy_span("/login")
                 else:
-                    fields = parse_grok_about(about)
-                    lines = []
-                    tier = fields.get("Subscription Tier")
-                    model = fields.get("Model")
-                    version = fields.get("CLI Version")
-                    if tier:
-                        lines.append("Subscription: %s" % tier)
-                    if model:
-                        lines.append("Model: %s" % model)
-                    if version:
-                        lines.append("CLI: %s" % version)
-                    text = "\n".join(lines) if lines else "Grok usage could not be read."
+                    text = await fetch_xai_usage_text(access_token=token, user_id=user_id)
+            except (ExternalError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                logger.error("Grok usage failed model_id=%s error=%s", self.model_id, exc)
+                text = "Grok usage failed: %s" % exc
         await self.send_outbound(
             text=text,
             chat_id=chat_id,

@@ -10,13 +10,18 @@ import tomllib
 from pathlib import Path
 
 from .station import Station
-from station.config.config import DEFAULT_CONSUL_URL, reject_public_secrets, require_config_path
+from station.config.config import (
+    DEFAULT_CONSUL_URL,
+    reject_public_secrets,
+    require_config_path,
+    resolve_station_config_path,
+)
 from station import logger
 from station.client.consul import consul_timeout
 from station.client.retry import client_session, ensure_prototype_failure_text
 from station.errors import ExternalError
 from station.timeouts import http_timeout
-from station.prototypes.boundary import ext_bool, ext_dict, ext_float, ext_int, ext_list, ext_str
+from station.prototypes.boundary import ext_bool, ext_dict, ext_int, ext_list, ext_str
 
 def _get_env(key: str) -> str | None:
     value = os.environ.get(key)
@@ -94,7 +99,7 @@ def _resolve_admin_token(
     token = (explicit or "").strip() or _get_env("STATION_ADMIN_TOKEN") or ""
     if token:
         return token
-    path = (config_path or "").strip() or _get_env("STATION_CONFIG_FILE") or ""
+    path = resolve_station_config_path(config_path)
     secret = (secret_path or "").strip() or _get_env("STATION_SECRET_FILE") or ""
     if not path and not secret:
         return ""
@@ -295,7 +300,7 @@ async def _admin_attach_prototype(
     admin_token: str,
     prototype_id: int,
     token: str,
-    kind: str = "station",
+    kind: str = "echo",
     name: str | None = None,
     config_file: str | None = None,
     secret_file: str | None = None,
@@ -310,7 +315,7 @@ async def _admin_attach_prototype(
         raise ExternalError("admin_token is required")
     url = f"{station_url}/admin/prototype"
     headers = {"X-Admin-Token": admin_token}
-    kind = (kind or "station").strip() or "station"
+    kind = (kind or "echo").strip() or "echo"
     name = (name or "").strip() or None
     token = (token or "").strip()
     payload = {
@@ -425,7 +430,27 @@ def _complete_ensure_prototype_payload(payload: dict) -> dict:
             out["max_models"] = cap
     return out
 
-async def _ensure_prototype(*, session: aiohttp.ClientSession, consul_url: str, payload: dict) -> dict:
+def _token_unissued(entry: dict) -> bool:
+    raw = entry.get("token")
+    if not isinstance(raw, str) or not raw.strip():
+        return True
+    return raw.strip().startswith("pending-")
+
+
+def unissued_prototype_names(config: dict) -> list[str]:
+    return [
+        (entry.get("name") or "").strip()
+        for entry in _collect_named_prototypes(config)
+        if _token_unissued(entry)
+    ]
+
+
+async def _ensure_prototype(
+    *,
+    session: aiohttp.ClientSession,
+    consul_url: str,
+    payload: dict,
+) -> dict:
     url = f"{consul_url.rstrip('/')}/api/ensure_prototype"
     payload = _complete_ensure_prototype_payload(payload)
     async with session.post(url, json=payload, timeout=consul_timeout()) as resp:
@@ -505,8 +530,10 @@ async def sync_prototype(
     prototype_name_override: str | None = None,
     desired_overrides: dict[str, object] | None = None,
     default_type: str | None = None,
+    names: list[str] | None = None,
+    include_description: bool = True,
 ) -> int:
-    config_path = (config_path or "").strip() or _get_env("STATION_CONFIG_FILE") or ""
+    config_path = resolve_station_config_path(config_path)
 
     config, secret_path = _require_prototype_secret(config_path, secret_path_override)
     secret_file = Path(secret_path)
@@ -549,8 +576,11 @@ async def sync_prototype(
         old_text = raw.decode("utf-8")
         new_text = old_text
         verified_tokens: list[str] = []
+        selected = None if names is None else {name.strip() for name in names if name.strip()}
         for entry in named:
             name = (entry.get("name") or "").strip()
+            if selected is not None and name not in selected:
+                continue
             payload: dict[str, object] = {"name": name}
             payload.update(_payload_from_prototype_entry(entry))
             if default_type and "type" not in payload:
@@ -559,9 +589,18 @@ async def sync_prototype(
                 for k, v in desired_overrides.items():
                     if v is not None:
                         payload[k] = v
-            ensured = await _ensure_prototype(session=session, consul_url=consul_url, payload=payload)
+            if not include_description:
+                logger.info("signin mint name=%s before listen", name)
+            else:
+                logger.info("signin updating name=%s", name)
+            ensured = await _ensure_prototype(
+                session=session,
+                consul_url=consul_url,
+                payload=payload,
+            )
             ensured_id = ext_int("prototype_id", ensured["prototype_id"])
             ensured_token = ext_str("token", ensured["token"], strip=False)
+            logger.info("signin updated name=%s id=%s", name, ensured_id)
             table_updates: dict[str, object] = {
                 "id": ensured_id,
                 "token": ensured_token,
@@ -610,7 +649,7 @@ def _run_rekey_local(args: argparse.Namespace) -> int:
     from station.conductor.rekey import rekey_local_secrets
 
     try:
-        config_path = (args.config_path or "").strip() or _get_env("STATION_CONFIG_FILE")
+        config_path = resolve_station_config_path(args.config_path)
         secret_path = (args.secret_path or "").strip() or None
         config = Config(config_file=config_path, secret_file=secret_path)
         if (args.consul_url or "").strip():
@@ -644,7 +683,7 @@ def _build_attach_prototype_parser(prog_name: str) -> argparse.ArgumentParser:
     parser.add_argument("--admin-token", dest="admin_token", default=None)
     parser.add_argument("--prototype-id", dest="prototype_id", type=int, default=None)
     parser.add_argument("--prototype-token", dest="prototype_token", default=None)
-    parser.add_argument("--kind", dest="kind", default="station")
+    parser.add_argument("--kind", dest="kind", default="echo")
     parser.add_argument("--name", "--prototype-name", dest="prototype_name", default=None)
     parser.add_argument("--config", dest="config_path", default=None)
     parser.add_argument("--secret", dest="secret_path", default=None)
@@ -667,7 +706,7 @@ def _build_attach_prototype_parser(prog_name: str) -> argparse.ArgumentParser:
     return parser
 
 def _run_update_token(args: argparse.Namespace) -> int:
-    config_path = (args.config_path or "").strip() or _get_env("STATION_CONFIG_FILE") or ""
+    config_path = resolve_station_config_path(args.config_path)
     admin_token = _resolve_admin_token(
         explicit=args.admin_token,
         config_path=config_path,
@@ -793,7 +832,7 @@ def _run_update_token(args: argparse.Namespace) -> int:
     return 0
 
 def _run_attach_prototype(args: argparse.Namespace) -> int:
-    config_path = (args.config_path or "").strip() or _get_env("STATION_CONFIG_FILE") or ""
+    config_path = resolve_station_config_path(args.config_path)
     admin_token = _resolve_admin_token(
         explicit=args.admin_token,
         config_path=config_path,
@@ -918,13 +957,36 @@ def _build_run_parser(prog_name: str) -> argparse.ArgumentParser:
     parser.add_argument("--is-local", dest="is_local", type=_parse_bool)
     return parser
 
+def _signin_kwargs(args: argparse.Namespace, default_type: str | None) -> dict:
+    return {
+        "config_path": args.config_path,
+        "secret_path_override": args.secret_path,
+        "consul_url_override": args.consul_url,
+        "prototype_name_override": args.prototype_name,
+        "desired_overrides": {
+            "description": args.description,
+            "type": args.type,
+            "access_point": args.access_point,
+            "path": args.path,
+            "status": args.status,
+            "private": args.private,
+            "max_chats": args.max_chats,
+            "max_models": args.max_models,
+            "charge": args.charge,
+            "is_local": args.is_local,
+        },
+        "default_type": default_type,
+    }
+
+
 def _start_station(
     *,
     args: argparse.Namespace,
     prototype_class=None,
     prototype_kind=None,
+    after_listen=None,
 ) -> None:
-    config_file = (args.config_path or "").strip() or os.environ.get("STATION_CONFIG_FILE")
+    config_file = resolve_station_config_path(args.config_path)
     secret_file = (args.secret_path or "").strip() or os.environ.get("STATION_SECRET_FILE")
     Station(
         host=args.host,
@@ -944,7 +1006,7 @@ def _start_station(
         station_app=args.station_app,
         prototype=prototype_class,
         prototype_kind=prototype_kind,
-    ).start()
+    ).start(after_listen=after_listen)
 
 def run_cli(
     *,
@@ -972,37 +1034,39 @@ def run_cli(
 
     logger = bootstrap_logger()
 
+    after_listen = None
     if args.do_signin:
-        desired_overrides = {
-            "description": args.description,
-            "type": args.type,
-            "access_point": args.access_point,
-            "path": args.path,
-            "status": args.status,
-            "private": args.private,
-            "max_chats": args.max_chats,
-            "max_models": args.max_models,
-            "charge": args.charge,
-            "is_local": args.is_local,
-        }
-        code = asyncio.run(
-            sync_prototype(
-                config_path=args.config_path,
-                secret_path_override=args.secret_path,
-                consul_url_override=args.consul_url,
-                prototype_name_override=args.prototype_name,
-                desired_overrides=desired_overrides,
-                default_type=default_type,
-            )
+        signin_kwargs = _signin_kwargs(args, default_type)
+        merged, _secret_path = _require_prototype_secret(
+            resolve_station_config_path(args.config_path),
+            args.secret_path,
         )
-        if code != 0:
-            return code
+        unissued = unissued_prototype_names(merged)
+        override_name = (args.prototype_name or "").strip()
+        if override_name:
+            unissued = [name for name in unissued if name == override_name]
+        if unissued:
+            code = asyncio.run(
+                sync_prototype(
+                    **signin_kwargs,
+                    names=unissued,
+                    include_description=False,
+                )
+            )
+            if code != 0:
+                return code
+
+        async def _after_listen():
+            return await sync_prototype(**signin_kwargs)
+
+        after_listen = _after_listen
 
     try:
         _start_station(
             args=args,
             prototype_class=prototype_class,
             prototype_kind=prototype_kind,
+            after_listen=after_listen,
         )
     except SystemExit:
         raise

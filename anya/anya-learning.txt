@@ -1,0 +1,16 @@
+anya has working memory and long-term memory
+anya can search memory and add memory and update memory and delete memory
+anya chat follows eva: one shared turn, unread messages, the final assistant message is the reply, send_message reaches another started chat
+the agent is the hermes prototype: one shared hermes session, hermes tools, hermes provider
+
+anya can use memory to store and use any experience and knowledge
+anya can learn anything and achieve anything if it can have enough experience and knowledge
+anya can generalize patterns or laws or principles or theories from exsiting experience and knowledge
+
+anya can learn and practice and experiment using tools
+anya can be taught
+
+teach experience and knowledge as much as possible first
+
+all learning relies on memories
+memory tools are enough

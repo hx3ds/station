@@ -159,7 +159,6 @@ class OpenCodeLaunchSettings:
     variant: str
     approvals_mode: str
     server_password: str
-    server_username: str
     extra_env: dict
     serve_args: list
     api_key: str
@@ -278,7 +277,6 @@ class OpenCodeLaunchSettings:
             variant=ext_mapping_get(model, "variant", (str,), ""),
             approvals_mode=ext_mapping_get(model, "approvals_mode", (str,), "always").lower(),
             server_password=ext_mapping_get(server, "password", (str,), ""),
-            server_username=ext_mapping_get(server, "username", (str,), "") or "opencode",
             extra_env=extra_env,
             serve_args=serve_args,
             api_key=api_key,

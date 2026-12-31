@@ -1,6 +1,7 @@
 import asyncio
 import math
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -158,6 +159,19 @@ _TELEGRAM_ALLOWED_UPDATES = [
     "message_reaction",
     "message_reaction_count",
 ]
+
+def telegram_webhook_url_matches(current, expected):
+    got = (current or "").strip().rstrip("/")
+    want = (expected or "").strip().rstrip("/")
+    return bool(want) and got == want
+
+
+def telegram_allowed_updates_match(current, expected):
+    if type(current) is not list:
+        return False
+    got = sorted(str(item).strip() for item in current if str(item).strip())
+    want = sorted(str(item).strip() for item in expected if str(item).strip())
+    return got == want
 
 def reply_quote_snippet(msg: dict) -> str:
     quote = msg.get("quote")
@@ -328,7 +342,7 @@ class TelegramIO:
         self._api_session: aiohttp.ClientSession | None = None
         self._network_ready = False
         self._fallback_ips: list[str] = parse_fallback_ip_env(os.environ.get("TELEGRAM_FALLBACK_IPS"))
-        self._webhook_configured: dict[str, float] = {}
+        self._webhook_checked: dict[str, float] = {}
         self._conflict_count = 0
         self._live_shares: dict[tuple[str, str], tuple[float | None, float, float]] = {}
         self._live_order: list[tuple[str, str]] = []
@@ -366,6 +380,10 @@ class TelegramIO:
     @property
     def webhook_active(self) -> bool:
         return self.webhook_enabled and bool(self.webhook_secret)
+
+    @property
+    def webhook_check_seconds(self) -> float:
+        return float(self.conductor.config.telegram_webhook_check_seconds)
 
     async def _ensure_network_ready(self) -> None:
         if self._network_ready and self._api_session and not self._api_session.closed:
@@ -455,7 +473,7 @@ class TelegramIO:
                 best = photo[-1]
                 best = ext_dict('telegram photo size', best)
                 if best.get("file_id"):
-                    att = {"type": "photo", "file_id": best.get("file_id"), "file_name": "", "content_type": ""}
+                    att = {"type": "photo", "file_id": best.get("file_id"), "file_name": "", "content_type": "image/jpeg"}
                     fs = best.get("file_size")
                     if fs is not None:
                         att["file_size"] = ext_int(fs, "file_size")
@@ -806,7 +824,10 @@ class TelegramIO:
         async with self.session.post(url, json={"drop_pending_updates": False}) as resp:
             body = await resp.json(content_type=None)
         body = ext_dict('telegram deleteWebhook body', body)
-        return bool(body.get("ok"))
+        ok = bool(body.get("ok"))
+        if ok:
+            self._webhook_checked.clear()
+        return ok
 
     async def _get_update_offset(self, acct_id: str) -> int:
         state = await self.conductor.db.get_local_account_runtime_state(
@@ -1124,6 +1145,35 @@ class TelegramIO:
             last_ok = True
         return last_ok
 
+    async def get_webhook_info(self, *, token: str) -> dict:
+        await self._ensure_network_ready()
+        api = f"{self._api_base()}/bot{token}/getWebhookInfo"
+        async with self.session.get(api) as resp:
+            body = await resp.json(content_type=None)
+            status = int(resp.status)
+        body = ext_dict("telegram getWebhookInfo body", body)
+        desc = ext_str(body.get("description"), "description")
+        if is_fatal_account_auth(status, desc):
+            raise AccountAuthRejected(desc or "telegram auth status %s" % status, status=status)
+        if not body.get("ok"):
+            raise ExternalError(desc or "telegram getWebhookInfo failed")
+        result = body.get("result")
+        return ext_dict("telegram getWebhookInfo result", result)
+
+    def _log_webhook_status(self, acct_id, info):
+        pending = ext_int(info.get("pending_update_count"), "pending_update_count")
+        last_error = ext_str(info.get("last_error_message"), "last_error_message")
+        last_error_date = ext_int(info.get("last_error_date"), "last_error_date")
+        recent = last_error_date > 0 and (time.time() - last_error_date) <= max(self.webhook_check_seconds * 2, 120)
+        if pending or (last_error and recent):
+            logger.warning(
+                "telegram webhook health acct_id=%s pending=%s last_error_date=%s last_error=%s",
+                acct_id,
+                pending,
+                last_error_date,
+                last_error,
+            )
+
     async def set_webhook(self, *, token: str, url: str, secret: str | None) -> bool:
         await self._ensure_network_ready()
         api = f"{self._api_base()}/bot{token}/setWebhook"
@@ -1245,8 +1295,8 @@ class TelegramIO:
         if not acct_id:
             return False
         now = asyncio.get_running_loop().time()
-        last = self._webhook_configured.get(acct_id, 0.0)
-        if now - last < 60.0:
+        last = self._webhook_checked.get(acct_id, 0.0)
+        if now - last < self.webhook_check_seconds:
             return True
         acct = await self.conductor.db.get_local_account(acct_id)
         if not acct:
@@ -1261,9 +1311,17 @@ class TelegramIO:
         if not secret:
             return False
         url = f"{base}/webhook/telegram/{acct_id}"
+        info = await self.get_webhook_info(token=token)
+        url_ok = telegram_webhook_url_matches(info.get("url"), url)
+        updates_ok = telegram_allowed_updates_match(info.get("allowed_updates"), _TELEGRAM_ALLOWED_UPDATES)
+        if url_ok and updates_ok:
+            self._log_webhook_status(acct_id, info)
+            self._webhook_checked[acct_id] = now
+            return True
         ok = await self.set_webhook(token=token, url=url, secret=secret)
         if ok:
-            self._webhook_configured[acct_id] = now
+            self._webhook_checked[acct_id] = now
+            logger.info("telegram webhook set acct_id=%s", acct_id)
         return ok
 
     async def process_update(self, *, acct_id: str, update: dict) -> bool:

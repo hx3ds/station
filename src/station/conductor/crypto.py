@@ -49,14 +49,7 @@ class LocalKey:
 
 
 def default_private_key_path(db_path: str) -> str:
-    db_path = (db_path or "").strip()
-    if not db_path:
-        return "local_conductor_key.pem"
-    abs_path = os.path.abspath(db_path)
-    dir_path = os.path.dirname(abs_path)
-    if not dir_path:
-        return "local_conductor_key.pem"
-    return os.path.join(dir_path, "local_conductor_key.pem")
+    return "db/local_conductor_key.pem"
 
 
 def _canonical(obj: dict) -> bytes:

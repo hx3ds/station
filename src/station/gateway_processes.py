@@ -9,7 +9,10 @@ PR_SET_PDEATHSIG = 1
 
 def install_parent_death_signal():
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(PR_SET_PDEATHSIG, int(signal.SIGTERM)) != 0:
+    prctl = getattr(libc, "prctl", None)
+    if prctl is None:
+        return
+    if prctl(PR_SET_PDEATHSIG, int(signal.SIGTERM)) != 0:
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG) failed")
     if os.getppid() == 1:
         os.kill(os.getpid(), signal.SIGTERM)

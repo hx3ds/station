@@ -37,29 +37,9 @@ def _require_admin(request):
         return web.json_response({"result": 1, "msg": "Unauthorized", "data": None}, status=401)
     return None
 
-def _toml_literal(value) -> str:
-    return "true" if value else "false"
-
-def _find_prototypes_table_ranges(lines: list[str]) -> list[tuple[int, int]]:
-    ranges = []
-    i = 0
-    while i < len(lines):
-        stripped = lines[i].strip()
-        if stripped == "[[prototypes]]" or stripped.startswith("[[prototypes]]"):
-            start = i
-            j = i + 1
-            while j < len(lines):
-                s = lines[j].strip()
-                if s.startswith("[[") or (s.startswith("[") and not s.startswith("[[")):
-                    break
-                j += 1
-            ranges.append((start, j))
-            i = j
-            continue
-        i += 1
-    return ranges
-
 def _persist_prototypes_array_token(config_file_path: str, prototype_id: int, token: str) -> bool:
+    from station.runner import _find_prototypes_table_ranges
+
     path = Path(config_file_path)
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines(keepends=True)
@@ -123,6 +103,7 @@ def _append_prototypes_table(
         block.append(f"config_file = {json.dumps(config_file)}")
     if secret_file:
         block.append(f"secret_file = {json.dumps(secret_file)}")
+    from station.runner import _toml_literal
     block.append(f"reply_to = {_toml_literal(reply_to)}")
     block.append("")
     path.write_text(text + "\n".join(block) + "\n", encoding="utf-8")
@@ -238,9 +219,9 @@ async def handle_admin_add_prototype(request):
         token = ext_str("token", body.get("token"), default="")
         if not token:
             raise ExternalError("Missing token")
-    kind = body.get("kind", "station")
+    kind = body.get("kind", "echo")
     if kind is None:
-        kind = "station"
+        kind = "echo"
     kind = ext_str("kind", kind, default="").strip()
     if not kind:
         raise ExternalError("Invalid kind")

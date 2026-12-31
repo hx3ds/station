@@ -23,7 +23,7 @@ from station import logger
 from station.client.retry import RetryableError, is_retryable_error, is_transient_status, retry_transient
 from station.errors import ExternalError
 from station.prototypes.boundary import ext_dict, ext_list
-from station.timeouts import http_timeout, ws_timeout
+from station.timeouts import ws_timeout
 
 _THREAD_CHANNEL_TYPES = {10, 11, 12}
 _DM_CHANNEL_TYPES = {1, 3}
@@ -1893,10 +1893,6 @@ class DiscordIO:
         @client.event
         async def on_raw_reaction_remove(payload):
             await self._deliver_reaction(acct_id=acct_id, payload=payload, removed=True)
-
-        @client.event
-        async def on_message_edit(before, after):
-            return
 
         @client.event
         async def on_voice_state_update(member, before, after):

@@ -95,11 +95,10 @@ _CHAT_TURN_INSTRUCTIONS = (
     "Call view_attachment with that file_id to look at one. "
     "The file bytes are not in history until you call view_attachment. "
     "Web search, X search, code execution, and image generation run on the server. Do not call those as functions. "
-    "Each round tells you when unread messages remain. "
-    "Call check_unread_messages to read them from newest to oldest, including messages that arrive during this turn. "
-    "Keep calling it until remaining is 0. Read all unread messages before the final reply. "
+    "If the chat that started this turn has unread messages, read them immediately by calling check_unread_messages. "
+    "Unread messages in other chats must be read before the final reply. Call check_unread_messages and read them from newest to oldest. Keep calling until remaining is 0. "
+    "That call marks the returned page read. It does not read them for you until you call it. "
     "Messages fetched at the start of a turn are already read. "
-    "Messages returned by check_unread_messages are marked read for this turn. "
 )
 
 def _skills_root():
@@ -295,7 +294,7 @@ CHAT_TOOLS = [
         "type": "function",
         "function": {
             "name": "check_unread_messages",
-            "description": "Read unread messages across all chats from newest to oldest and mark them read. This includes messages that arrive during the turn. Call this when a round says unread messages remain. Keep calling until remaining is 0. Read all of them before the final reply.",
+            "description": "Read unread messages, newest first, and mark that page read. Call it immediately when the chat that started this turn has unread messages. Read unread messages in other chats before the final reply. Keep calling until remaining is 0.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -449,39 +448,6 @@ def response_tools(local_tools, *, server_tools=None):
     return tools
 
 
-def parse_tool_calls(message):
-    raw = message.get("tool_calls")
-    if raw is None:
-        return []
-    calls = ext_list("tool_calls", raw)
-    parsed = []
-    for index, item in enumerate(calls):
-        item = ext_dict("tool_calls[%d]" % index, item)
-        call_id = ext_str("tool_calls[%d].id" % index, item.get("id"))
-        if not call_id:
-            raise ExternalError("tool_calls[%d].id is required" % index)
-        function = item.get("function")
-        function = ext_dict("tool_calls[%d].function" % index, function)
-        name = ext_str("tool_calls[%d].function.name" % index, function.get("name"))
-        if not name:
-            raise ExternalError("tool_calls[%d].function.name is required" % index)
-        arguments = _tool_arguments(
-            "tool_calls[%d].function.arguments" % index,
-            function.get("arguments"),
-        )
-        parsed.append({
-            "id": call_id,
-            "name": name,
-            "arguments": arguments,
-            "api": {
-                "id": call_id,
-                "type": "function",
-                "function": {"name": name, "arguments": json.dumps(arguments)},
-            },
-        })
-    return parsed
-
-
 def parse_response_function_calls(output):
     items = ext_list("response output", output)
     parsed = []
@@ -596,21 +562,35 @@ def format_fetched_messages(messages):
     return "\n\n".join(blocks)
 
 
-def format_unread_notice(storage_dir):
+def format_unread_notice(storage_dir, *, acct_id="", chat_id=""):
     rows = list_unread_messages(storage_dir)
     if not rows:
         return ""
+    here = 0
     counts = {}
     for row in rows:
         key = (row["acct_id"], row["chat_id"])
+        if acct_id and chat_id and key == (acct_id, chat_id):
+            here += 1
+            continue
         counts[key] = counts.get(key, 0) + 1
-    lines = []
-    for (acct_id, chat_id), count in counts.items():
-        lines.append("acct_id=%s chat_id=%s unread=%s" % (acct_id, chat_id, count))
-    return (
-        "Unread messages remain in chat history (%d), newest first. Call check_unread_messages and read all of them from newest to oldest before your final reply. Messages that arrive during this turn stay unread until you check them.\n%s"
-        % (len(rows), "\n".join(lines))
-    )
+    parts = []
+    if here:
+        parts.append(
+            "Unread messages remain in the chat that started this turn (acct_id=%s chat_id=%s unread=%s). "
+            "Read them immediately. Call check_unread_messages. "
+            "The messages stay unread until you call it."
+            % (acct_id, chat_id, here)
+        )
+    if counts:
+        lines = [
+            "Unread messages remain in other chats (%d), newest first. Call check_unread_messages and read all of them from newest to oldest before your final reply. Messages that arrive during this turn stay unread until you check them."
+            % sum(counts.values())
+        ]
+        for (row_acct, row_chat), count in counts.items():
+            lines.append("acct_id=%s chat_id=%s unread=%s" % (row_acct, row_chat, count))
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
 
 
 def check_unread_page(storage_dir, *, limit):

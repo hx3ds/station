@@ -6,6 +6,7 @@ from station import logger
 from station.runtime import values
 from station.errors import ExternalError
 from station.prototypes.chat_history import load_messages, new_message_id, remember_chat_route, save_messages
+from station.prototypes.launch_settings import merge_launch_settings
 from station.prototypes.prototype import Prototype
 from station.timeouts import http_timeout
 
@@ -37,6 +38,9 @@ NO_REPLY = "Lia had no reply."
 
 
 class LiaPrototype(Prototype):
+    async def _check_dependencies(self):
+        self._build_settings()
+
     async def start(self):
         self._settings = self._build_settings()
         settings = self._settings
@@ -51,15 +55,15 @@ class LiaPrototype(Prototype):
         )
         return await super().start()
 
-    def _build_settings(self, model_settings=None):
-        from station.config.config import load_optional_toml, merge_nested
+    async def _restart_runtime(self):
+        self._settings = self._build_settings()
 
-        raw = dict(self.prototype_config.config or {})
-        secret_file = self.secret_file or self.prototype_config.secret_file
-        if secret_file:
-            raw = merge_nested(raw, load_optional_toml(secret_file, "prototype secret file", secret=True))
-        if model_settings:
-            raw = merge_nested(raw, model_settings)
+    def _build_settings(self, model_settings=None):
+        raw = merge_launch_settings(
+            {} if model_settings is None else model_settings,
+            config_file=self.config_file or self.prototype_config.config_file,
+            secret_file=self.secret_file or self.prototype_config.secret_file,
+        )
         return LiaSettings.from_data(raw)
 
     def _gate(self, settings):

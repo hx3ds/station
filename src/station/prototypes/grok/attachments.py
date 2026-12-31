@@ -19,8 +19,4 @@ class GrokAttachments(WorkspaceAttachmentStaging):
                 continue
             manifest_lines.append(self._attachment_manifest_line(attachment))
 
-        message = (text or "").strip()
-        if manifest_lines:
-            manifest = self._attachment_manifest_text(manifest_lines, product_name="Grok")
-            message = ("%s\n\n%s" % (message, manifest)).strip() if message else manifest
-        return message, image_paths
+        return self._prompt_with_manifest(text, manifest_lines, product_name="Grok"), image_paths

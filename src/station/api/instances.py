@@ -8,9 +8,37 @@ PROTOTYPE_FAILED_REPLY = "The prototype had issues. You can reach this prototype
 class ModelStartError(Exception):
     pass
 
-def prototype_start_failed(app, prototype_id):
-    failed = app.get("prototype_start_failed")
-    return failed is not None and prototype_id in failed
+async def check_hosted_prototype_dependencies(app):
+    registry = app.get("tenants")
+    if registry is None:
+        return
+    failed = app.setdefault("prototype_start_failed", set())
+    for prototype_id in registry.prototype_ids:
+        if prototype_id in failed:
+            continue
+        tenant = registry.get(prototype_id)
+        if tenant is None:
+            continue
+        instance = create_tenant_instance(
+            app,
+            tenant,
+            prototype_id=prototype_id,
+            model_id="deps-%s" % prototype_id,
+            model_settings={},
+        )
+        try:
+            await instance._ensure_dependencies()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            failed.add(prototype_id)
+            logger.error(
+                "prototype dependencies failed prototype_id=%s kind=%s error=%s",
+                prototype_id,
+                tenant.kind,
+                e,
+            )
+            logger.error("prototype start skipped prototype_id=%s kind=%s", prototype_id, tenant.kind)
 
 async def precheck_prototype(app, prototype_id):
     ready = app.setdefault("prototype_start_ready", set())
@@ -72,6 +100,12 @@ async def precheck_prototype(app, prototype_id):
                 exc_info=stop_error,
             )
         return True
+
+def clear_prototype_precheck(app, prototype_id):
+    ready = app.setdefault("prototype_start_ready", set())
+    failed = app.setdefault("prototype_start_failed", set())
+    ready.discard(prototype_id)
+    failed.discard(prototype_id)
 
 def instance_kind(app, instance):
     registry = app.get("tenants")

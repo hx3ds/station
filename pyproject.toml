@@ -10,6 +10,16 @@ license = "MIT"
 requires-python = ">=3.12"
 dynamic = ["dependencies"]
 
+[project.entry-points."station.prototypes"]
+echo = "station.prototypes.echo:EchoPrototype"
+hermes = "station.prototypes.hermes.prototype:HermesPrototype"
+anya = "station.prototypes.anya.prototype:AnyaPrototype"
+eva = "station.prototypes.eva.prototype:EvaPrototype"
+lia = "station.prototypes.lia.prototype:LiaPrototype"
+opencode = "station.prototypes.opencode.prototype:OpenCodePrototype"
+pi = "station.prototypes.pi.prototype:PiPrototype"
+grok = "station.prototypes.grok.prototype:GrokPrototype"
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 include-package-data = false

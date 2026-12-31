@@ -536,11 +536,6 @@ async def _handle_reception(request):
         dedupe_key = f"{model_id}:{request_id}"
         if await db.is_duplicate_request(dedupe_key):
             return web.json_response({"result": 0, "msg": "Duplicate", "data": None}, status=200)
-    if not await precheck_prototype(app, tenant.id):
-        await _reply_prototype_failed(app, tenant, model_id=model_id, chat_id=chat_id, acct_id=acct_id)
-        if dedupe_key:
-            await db.remember_request(dedupe_key)
-        return _quiet_ok()
 
     if request.content_type and request.content_type.startswith("multipart/"):
         form = await request.post()
@@ -594,6 +589,12 @@ async def _handle_reception(request):
             raise ExternalError("Invalid JSON body", reason="invalid_request")
         body = ext_dict("body", body)
     body = _normalize_conductor_message_body(body)
+    is_command = is_slash_command(body.get("text") or "")
+    if not is_command and not await precheck_prototype(app, tenant.id):
+        await _reply_prototype_failed(app, tenant, model_id=model_id, chat_id=chat_id, acct_id=acct_id)
+        if dedupe_key:
+            await db.remember_request(dedupe_key)
+        return _quiet_ok()
 
     session = app["session"]
     consul_url = config.consul_url
@@ -605,7 +606,7 @@ async def _handle_reception(request):
     created = False
     if instance is not None and same_prototype(tenant.id, instance.prototype_id):
         settings = instance.model_settings
-        if not instance._started:
+        if not instance._started and not is_command:
             start_resp = await _start_instance(app=app, instance=instance, model_id=model_id, chat_id=chat_id, acct_id=acct_id)
             if start_resp is not None:
                 return start_resp
@@ -643,11 +644,7 @@ async def _handle_reception(request):
         if stale is not None:
             await _stop_replaced_instance(model_id, stale)
 
-        if created:
-            start_resp = await _start_instance(app=app, instance=instance, model_id=model_id, chat_id=chat_id, acct_id=acct_id)
-            if start_resp is not None:
-                return start_resp
-        elif not instance._started:
+        if not is_command and (created or not instance._started):
             start_resp = await _start_instance(app=app, instance=instance, model_id=model_id, chat_id=chat_id, acct_id=acct_id)
             if start_resp is not None:
                 return start_resp

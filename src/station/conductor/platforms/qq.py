@@ -1018,7 +1018,6 @@ class QQIO:
                 continue
             filename = ext_str(a.get("filename"), "filename").strip()
             content_type = ext_str(a.get("content_type"), "content_type").strip()
-            ct_lower = content_type.lower()
             if self._is_voice(content_type, filename):
                 att_type = "voice"
             else:

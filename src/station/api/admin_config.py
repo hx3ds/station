@@ -41,19 +41,15 @@ _FIELDS = (
     ("STATION_OUTBOUND_RETRY_BASE_SECONDS", "Server", "float", "live", False),
     ("STATION_OUTBOUND_CIRCUIT_FAILURES", "Server", "int", "live", False),
     ("STATION_OUTBOUND_CIRCUIT_COOLDOWN_SECONDS", "Server", "float", "live", False),
-    ("STATION_LOGIN_DEVICE_BURST_GROK", "Server", "int", "live", False),
     ("STATION_LOGIN_DEVICE_BURST_GPT", "Server", "int", "live", False),
     ("STATION_LOGIN_START_WAIT_SECONDS", "Server", "int", "live", False),
     ("STATION_LOGIN_DEVICE_LIMIT_SECONDS", "Server", "int", "live", False),
     ("STATION_LOGIN_DEVICE_LIMIT_CAP_SECONDS", "Server", "int", "live", False),
-    ("STATION_CODEX_INFLIGHT", "Server", "int", "live", False),
-    ("STATION_CODEX_PAUSE_SECONDS", "Server", "int", "live", False),
     ("STATION_ACCOUNT_BACKOFF_CAP_SECONDS", "Server", "int", "live", False),
     ("STATION_CONNECT_TIMEOUT_SECONDS", "Server", "int", "live", False),
     ("STATION_IO_TIMEOUT_SECONDS", "Server", "int", "live", False),
     ("STATION_LONG_IO_TIMEOUT_SECONDS", "Server", "int", "live", False),
     ("STATION_TURN_TIMEOUT_SECONDS", "Server", "int", "live", False),
-    ("STATION_STREAM_IDLE_TIMEOUT_SECONDS", "Server", "int", "live", False),
     ("STATION_WS_READ_TIMEOUT_SECONDS", "Server", "int", "live", False),
     ("STATION_PROCESS_STOP_TIMEOUT_SECONDS", "Server", "int", "live", False),
     ("STATION_LOCK_TIMEOUT_SECONDS", "Server", "int", "live", False),
@@ -77,6 +73,7 @@ _FIELDS = (
     ("TELEGRAM_API_URL", "Platforms", "str", "live", False),
     ("TELEGRAM_WEBHOOK_MODE", "Platforms", "bool", "live", False),
     ("TELEGRAM_WEBHOOK_SECRET", "Platforms", "str", "live", True),
+    ("TELEGRAM_WEBHOOK_CHECK_SECONDS", "Platforms", "int", "live", False),
     ("DISCORD_API_URL", "Platforms", "str", "live", False),
     ("WHATSAPP_CLOUD_API_URL", "Platforms", "str", "live", False),
     ("WHATSAPP_WS_URL", "Platforms", "str", "live", False),
@@ -134,19 +131,15 @@ def _running_value(config, key):
         "STATION_OUTBOUND_RETRY_BASE_SECONDS": server.outbound_retry_base_seconds,
         "STATION_OUTBOUND_CIRCUIT_FAILURES": server.outbound_circuit_failures,
         "STATION_OUTBOUND_CIRCUIT_COOLDOWN_SECONDS": server.outbound_circuit_cooldown_seconds,
-        "STATION_LOGIN_DEVICE_BURST_GROK": server.login_device_burst_grok,
         "STATION_LOGIN_DEVICE_BURST_GPT": server.login_device_burst_gpt,
         "STATION_LOGIN_START_WAIT_SECONDS": server.login_start_wait_seconds,
         "STATION_LOGIN_DEVICE_LIMIT_SECONDS": server.login_device_limit_seconds,
         "STATION_LOGIN_DEVICE_LIMIT_CAP_SECONDS": server.login_device_limit_cap_seconds,
-        "STATION_CODEX_INFLIGHT": server.codex_inflight,
-        "STATION_CODEX_PAUSE_SECONDS": server.codex_pause_seconds,
         "STATION_ACCOUNT_BACKOFF_CAP_SECONDS": server.account_backoff_cap_seconds,
         "STATION_CONNECT_TIMEOUT_SECONDS": server.connect_timeout_seconds,
         "STATION_IO_TIMEOUT_SECONDS": server.io_timeout_seconds,
         "STATION_LONG_IO_TIMEOUT_SECONDS": server.long_io_timeout_seconds,
         "STATION_TURN_TIMEOUT_SECONDS": server.turn_timeout_seconds,
-        "STATION_STREAM_IDLE_TIMEOUT_SECONDS": server.stream_idle_timeout_seconds,
         "STATION_WS_READ_TIMEOUT_SECONDS": server.ws_read_timeout_seconds,
         "STATION_PROCESS_STOP_TIMEOUT_SECONDS": server.process_stop_timeout_seconds,
         "STATION_LOCK_TIMEOUT_SECONDS": server.lock_timeout_seconds,
@@ -170,6 +163,7 @@ def _running_value(config, key):
         "TELEGRAM_API_URL": config.telegram_api_url,
         "TELEGRAM_WEBHOOK_MODE": config.telegram_webhook_mode,
         "TELEGRAM_WEBHOOK_SECRET": config.telegram_webhook_secret,
+        "TELEGRAM_WEBHOOK_CHECK_SECONDS": config.telegram_webhook_check_seconds,
         "DISCORD_API_URL": config.discord_api_url,
         "WHATSAPP_CLOUD_API_URL": config.whatsapp_cloud_api_url,
         "WHATSAPP_WS_URL": config.whatsapp_ws_url,
@@ -265,13 +259,13 @@ def _prototype_pending(config, entry):
     running = _running_prototype(config, entry.get("id"))
     if running is None:
         return True
-    kind = str(entry.get("kind") or "station")
+    kind = str(entry.get("kind") or "echo")
     config_file = str(entry.get("config_file") or "")
     secret_file = str(entry.get("secret_file") or "")
     name = str(entry.get("name") or "")
     return (
         name != (getattr(running, "name", "") or "")
-        or kind != (running.kind or "station")
+        or kind != (running.kind or "echo")
         or _pending("restart", config_file, running.config_file or "", "config_file")
         or _pending("restart", secret_file, running.secret_file or "", "secret_file")
     )
@@ -290,7 +284,7 @@ def _prototypes(config):
             {
                 "id": prototype_id,
                 "name": str(entry.get("name") or ""),
-                "kind": str(entry.get("kind") or "station"),
+                "kind": str(entry.get("kind") or "echo"),
                 "config_file": str(entry.get("config_file") or ""),
                 "secret_file": str(entry.get("secret_file") or ""),
                 "reply_to": bool(entry.get("reply_to")),

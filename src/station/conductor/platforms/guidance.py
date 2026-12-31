@@ -10,7 +10,6 @@ from station.prototypes.launch_settings import env_int
 MAX_TELEGRAM_MESSAGE_LENGTH = 4096
 MAX_TELEGRAM_CAPTION_LENGTH = 1024
 MAX_DISCORD_MESSAGE_LENGTH = 2000
-MAX_DISCORD_SPLIT_MESSAGES = 8
 MAX_WHATSAPP_MESSAGE_LENGTH = 4096
 MAX_QQ_MESSAGE_LENGTH = 4000
 MAX_WEIXIN_MESSAGE_LENGTH = 2000
@@ -728,27 +727,6 @@ def location_injection(lat, lon, venue_title="", address=""):
     parts.append(f"Map: https://www.google.com/maps/search/?api=1&query={lat_s},{lon_s}")
     return "\n".join(parts)
 
-def parse_geo_uri(uri):
-    uri = (uri or "").strip()
-    if not uri:
-        return None
-    for sep in (";", "?"):
-        i = uri.find(sep)
-        if i >= 0:
-            uri = uri[:i]
-    if not uri.lower().startswith("geo:"):
-        return None
-    coords = uri[4:]
-    parts = coords.split(",")
-    if len(parts) < 2:
-        return None
-    try:
-        lat = float(parts[0].strip())
-        lon = float(parts[1].strip())
-    except ValueError:
-        return None
-    return lat, lon
-
 def contact_injection(name="", phones=None):
     parts = ["[The user shared a contact.]"]
     name = (name or "").strip()
@@ -898,7 +876,6 @@ def media_kind_from_method(method: str) -> str:
 
 _AUDIO_EXTS = frozenset({".ogg", ".opus", ".mp3", ".wav", ".m4a", ".flac"})
 _TELEGRAM_AUDIO_EXTS = frozenset({".mp3", ".m4a"})
-_TELEGRAM_VOICE_EXTS = frozenset({".ogg", ".opus"})
 
 def resolve_telegram_media_method(method, filename=""):
     method = (method or "").strip()

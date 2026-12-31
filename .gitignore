@@ -33,3 +33,5 @@ weixin_accounts/
 *.pem.pub
 
 .DS_Store
+
+prop/

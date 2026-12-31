@@ -43,6 +43,9 @@ class GrokLaunchSettings:
     video_poll_timeout_s: int
     max_tasks: int
     unread_limit: int
+    login_device_burst_grok: int
+    codex_inflight: int
+    codex_pause_seconds: int
 
     @classmethod
     def from_model_settings(cls, model_settings, *, config_file=None, secret_file=None, overlay=None):
@@ -91,6 +94,15 @@ class GrokLaunchSettings:
         unread_limit = ext_mapping_get(limits, "unread_limit", (int,), 50)
         if unread_limit <= 0:
             raise ExternalError("limits.unread_limit must be positive")
+        login_device_burst_grok = ext_mapping_get(limits, "login_device_burst_grok", (int,), 5)
+        if login_device_burst_grok <= 0:
+            raise ExternalError("limits.login_device_burst_grok must be positive")
+        codex_inflight = ext_mapping_get(limits, "codex_inflight", (int,), 4)
+        if codex_inflight <= 0:
+            raise ExternalError("limits.codex_inflight must be positive")
+        codex_pause_seconds = ext_mapping_get(limits, "codex_pause_seconds", (int,), 30)
+        if codex_pause_seconds <= 0:
+            raise ExternalError("limits.codex_pause_seconds must be positive")
 
         sample_rate = ext_mapping_get(realtime, "sample_rate", (int,), 24000)
         if sample_rate not in {8000, 16000, 22050, 24000, 32000, 44100, 48000}:
@@ -136,4 +148,7 @@ class GrokLaunchSettings:
             video_poll_timeout_s=video_poll_timeout_s,
             max_tasks=max_tasks,
             unread_limit=unread_limit,
+            login_device_burst_grok=login_device_burst_grok,
+            codex_inflight=codex_inflight,
+            codex_pause_seconds=codex_pause_seconds,
         )

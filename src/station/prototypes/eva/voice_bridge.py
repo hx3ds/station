@@ -57,7 +57,7 @@ class GrokVoiceBridge:
         instructions = settings.system_prompt or "You are a concise voice assistant."
         instructions = "%s\n%s" % (instructions, live_session_instructions())
 
-        async def on_tool(name, arguments, turn_state):
+        async def on_tool(name, arguments):
             token = hermes_chat_context.set({
                 "chat_id": chat_key,
                 "acct_id": acct_key,
@@ -65,7 +65,7 @@ class GrokVoiceBridge:
                 "chat_type": chat_type,
             })
             try:
-                return await self._realtime_tool(name, arguments, turn_state)
+                return await self._realtime_tool(name, arguments)
             finally:
                 hermes_chat_context.reset(token)
 
@@ -79,7 +79,6 @@ class GrokVoiceBridge:
             push_audio_pcm_48k=push_audio_pcm,
             on_transcript=on_transcript,
             on_tool=on_tool,
-            on_fail=self._fail_realtime_turn,
             function_tools=live_function_tools(),
         )
         try:

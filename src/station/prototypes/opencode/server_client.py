@@ -12,7 +12,7 @@ import aiohttp
 
 from station import logger
 from station.client.retry import client_session
-from station.timeouts import turn_timeout_s, http_timeout, read_line, ws_timeout
+from station.timeouts import turn_timeout_s, http_timeout, ws_timeout
 from station.errors import ExternalError
 from station.prototypes.boundary import ext_dict, ext_list, ext_str
 from station.prototypes.gateway_process import SessionEvent, SessionEventBus, close_subprocess, gateway_subprocess_kwargs
@@ -321,6 +321,17 @@ class OpenCodeServerProcess:
             "/session/%s/model" % quote(session_id, safe=""),
             json_body=body,
             expect_json=False,
+        )
+
+    async def session_delete(self, session_id):
+        session_id = ext_str("OpenCode session id", session_id)
+        if not session_id:
+            return
+        await self._request_json(
+            "DELETE",
+            "/session/%s" % quote(session_id, safe=""),
+            expect_json=False,
+            allow_statuses=(404,),
         )
 
     async def session_get(self, session_id):
@@ -704,7 +715,7 @@ class OpenCodeServerProcess:
     async def _read_stdout(self):
         stream = self.proc.stdout
         while True:
-            line = await read_line(stream, "opencode stdout")
+            line = await stream.readline()
             if not line:
                 break
             text = line.decode("utf-8", "replace").rstrip()
@@ -717,7 +728,7 @@ class OpenCodeServerProcess:
     async def _read_stderr(self):
         stream = self.proc.stderr
         while True:
-            line = await read_line(stream, "opencode stderr")
+            line = await stream.readline()
             if not line:
                 break
             text = line.decode("utf-8", "replace").rstrip()

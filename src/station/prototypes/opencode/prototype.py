@@ -2,9 +2,9 @@ import os
 
 from station import logger
 from station.errors import ExternalError
-from station.prototypes.chat_history import load_session_id
 from station.prototypes.copyfmt import copy_value
-from station.prototypes.effort import effort_saved_text, effort_status_text, effort_usage, match_effort
+from station.prototypes.dependencies import require_command, require_ffmpeg_for_voice
+from station.prototypes.effort import PrototypeEffort
 from station.prototypes.gateway_lifecycle import PrototypeGateway
 from station.prototypes.model_config import PrototypeModelConfig, load_overlay
 from station.prototypes.prototype import Prototype
@@ -17,7 +17,7 @@ from .config import LOCAL_EFFORTS, OpenCodeLaunchSettings, local_thinking_flag, 
 from .server_client import OpenCodeServerProcess, opencode_effort_options
 from .worker import OpenCodeWorker
 
-class OpenCodePrototype(PrototypeModelConfig, OpenCodeAuthFlow, PrototypeWorkspace, OpenCodeWorker, OpenCodeAttachments, PrototypeSpeech, PrototypeGateway, Prototype):
+class OpenCodePrototype(PrototypeEffort, PrototypeModelConfig, OpenCodeAuthFlow, PrototypeWorkspace, OpenCodeWorker, OpenCodeAttachments, PrototypeSpeech, PrototypeGateway, Prototype):
     WORKSPACE_OVERRIDE_NAME = "opencode_workspace"
 
     def __init__(self, app, prototype_id, model_id, model_settings=None, *, config_file=None, secret_file=None):
@@ -65,6 +65,14 @@ class OpenCodePrototype(PrototypeModelConfig, OpenCodeAuthFlow, PrototypeWorkspa
         if settings.uses_local_llm():
             return False
         return not settings.api_key
+
+    async def _check_dependencies(self):
+        settings = self._build_settings()
+        require_command(
+            settings.command,
+            "Linux OpenCode ELF not found at /usr/local/bin/opencode or ~/.local/bin/opencode",
+        )
+        require_ffmpeg_for_voice(settings.voice_reply_mode)
 
     async def _start_gateway_locked(self):
         settings = self._build_settings()
@@ -117,8 +125,17 @@ class OpenCodePrototype(PrototypeModelConfig, OpenCodeAuthFlow, PrototypeWorkspa
         if settings.uses_xai() and settings.api_key:
             await self._apply_xai_api_key(gateway, settings.api_key)
 
-    def _effort_supported(self):
-        return True
+    def _effort_overlay_path(self):
+        return "model.variant"
+
+    def _effort_current(self):
+        return self._build_settings().variant or ""
+
+    def _effort_default_label(self):
+        return ""
+
+    async def _effort_options(self):
+        return await self._opencode_effort_options()
 
     def _settings_extra_lines(self):
         lines = list(super()._settings_extra_lines())
@@ -142,38 +159,45 @@ class OpenCodePrototype(PrototypeModelConfig, OpenCodeAuthFlow, PrototypeWorkspa
             return LOCAL_EFFORTS
         return options
 
-    async def _effort_status(self, *, chat_id, acct_id):
-        settings = self._build_settings()
-        options = await self._opencode_effort_options()
-        return effort_status_text(settings.variant, options)
-
-    async def _effort_apply(self, level, *, chat_id, acct_id):
-        previous = self._build_settings()
-        options = await self._opencode_effort_options()
-        chosen = match_effort(level, options)
-        if not chosen:
-            raise ExternalError(effort_usage(options))
-        level = chosen
-        self._remember_overlay("model.variant", level)
-        thinking_changed = previous.uses_local_llm() and local_thinking_flag(previous.variant) is not local_thinking_flag(level)
-        if thinking_changed and self._gateway is not None:
+    async def _after_overlay_change(self, previous=None):
+        if previous is None:
+            previous = self._settings
+        self._settings = None
+        nxt = self._build_settings()
+        restart = False
+        if previous is not None:
+            if previous.uses_local_llm() != nxt.uses_local_llm():
+                restart = True
+            elif nxt.uses_local_llm() and previous.local_llm_base_url != nxt.local_llm_base_url:
+                restart = True
+            elif previous.uses_local_llm() and local_thinking_flag(previous.variant) is not local_thinking_flag(nxt.variant):
+                restart = True
+        if restart and self._gateway is not None:
             await self._restart_gateway()
+            return
+        self._settings = nxt
         gateway = self._gateway
-        settings = self._build_settings()
-        self._settings = settings
-        if gateway is not None:
-            gateway.settings = settings
-            session_id = load_session_id(self.storage_dir, acct_id, chat_id)
-            if session_id:
+        if gateway is None:
+            return
+        gateway.settings = nxt
+        async for _acct_id, _chat_id, session_id in self._each_saved_session():
+            try:
                 info = await gateway.session_get(session_id)
-                if info is not None:
-                    await gateway.session_switch_model(
-                        session_id,
-                        model_id=settings.model,
-                        provider_id=settings.gateway_provider(),
-                        variant=level,
-                    )
-        return effort_saved_text(level)
+                if info is None:
+                    continue
+                await gateway.session_switch_model(
+                    session_id,
+                    model_id=nxt.model,
+                    provider_id=nxt.gateway_provider(),
+                    variant=nxt.variant,
+                )
+            except Exception as exc:
+                logger.error(
+                    "OpenCode live config switch failed model_id=%s session_id=%s error=%s",
+                    self.model_id,
+                    session_id,
+                    exc,
+                )
 
     def _kind_help_commands(self):
         return [

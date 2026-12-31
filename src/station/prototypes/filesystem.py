@@ -13,6 +13,21 @@ _VALID_KINDS = ("chat", "temp")
 _VALID_FOLDERS = ("download", "temp")
 _VALID_STATUSES = ("registered", "ready")
 _KIND_FOLDER = {"chat": "download", "temp": "temp"}
+_MIME_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "video/mp4": ".mp4",
+    "application/pdf": ".pdf",
+}
 _PUBLIC_META_KEYS = (
     "file_id",
     "folder",
@@ -57,6 +72,52 @@ def ext_from_name(name):
     _, ext = os.path.splitext(base)
     return sanitize_ext(ext)
 
+def ext_from_mime(mime):
+    mime = ext_str("mime_type", mime)
+    if not mime:
+        return ""
+    return sanitize_ext(_MIME_EXT.get(mime.split(";")[0].strip().lower(), ""))
+
+def ext_from_bytes(data):
+    if not data:
+        return ""
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        return ".gif"
+    if data.startswith(b"RIFF") and len(data) >= 12 and data[8:12] == b"WEBP":
+        return ".webp"
+    if data.startswith(b"BM"):
+        return ".bmp"
+    if data.startswith(b"%PDF"):
+        return ".pdf"
+    if data.startswith(b"OggS"):
+        return ".ogg"
+    if data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+        return ".mp3"
+    if data.startswith(b"RIFF") and len(data) >= 12 and data[8:12] == b"WAVE":
+        return ".wav"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return ".mp4"
+    return ""
+
+def infer_ext(*, name="", mime="", data=None, ext=None):
+    if ext is not None:
+        e = sanitize_ext(ext)
+        if e:
+            return e
+    e = ext_from_name(name)
+    if e:
+        return e
+    e = ext_from_mime(mime)
+    if e:
+        return e
+    if data is not None:
+        return ext_from_bytes(data)
+    return ""
+
 def disk_name(*, kind, file_id, ext=""):
     e = sanitize_ext(ext)
     return f"{kind}_{file_id}{e}"
@@ -81,7 +142,7 @@ class BoundFileSystem:
 
     @property
     def root(self):
-        p = model_dir(self.fs_root, self.prototype_id, self.model_id)
+        p = os.path.realpath(model_dir(self.fs_root, self.prototype_id, self.model_id))
         os.makedirs(p, exist_ok=True)
         return p
 
@@ -106,12 +167,30 @@ class BoundFileSystem:
         return f"{row['folder']}/{name}"
 
     def absolute_path_for_row(self, row):
-        return os.path.join(self.root, self.relative_path_for_row(row))
+        return os.path.realpath(os.path.join(self.root, self.relative_path_for_row(row)))
+
+    def _ensure_row_ext(self, row):
+        if sanitize_ext(row.get("ext") or ""):
+            return row
+        full = os.path.join(self.root, self.relative_path_for_row(row))
+        if not os.path.isfile(full):
+            return row
+        with open(full, "rb") as f:
+            head = f.read(64)
+        e = infer_ext(name=row.get("original_name") or "", mime=row.get("mime_type") or "", data=head)
+        if not e:
+            return row
+        dest = os.path.join(os.path.dirname(full), disk_name(kind=row["kind"], file_id=row["file_id"], ext=e))
+        if dest != full:
+            os.replace(full, dest)
+        self.db.update_file(row["file_id"], model_id=self.model_id, ext=e)
+        return self._get_row(row["file_id"])
 
     def resolve_file_id(self, file_id):
         row = self._get_row(file_id)
         if row is None:
             raise ExternalError("file_not_found")
+        row = self._ensure_row_ext(row)
         return self.absolute_path_for_row(row)
 
     def _public_meta(self, row):
@@ -182,6 +261,7 @@ class BoundFileSystem:
         row = self._get_row(file_id, include_remote=False)
         if row is None:
             raise ExternalError("file_not_found")
+        row = self._ensure_row_ext(row)
         meta = self._public_meta(row)
         full = self.absolute_path_for_row(row)
         meta["path"] = full
@@ -219,6 +299,7 @@ class BoundFileSystem:
         if row["kind"] != "chat":
             raise ExternalError("not_chat_file")
         if row["status"] == "ready":
+            row = self._ensure_row_ext(row)
             full = self.absolute_path_for_row(row)
             if os.path.isfile(full):
                 meta = self.check_file(file_id)
@@ -254,14 +335,22 @@ class BoundFileSystem:
         )
         if not data:
             raise ExternalError("download_failed")
+        e = infer_ext(
+            name=row.get("original_name") or "",
+            mime=row.get("mime_type") or "",
+            data=data,
+            ext=row.get("ext"),
+        )
         full, size = self._write_bytes(
             folder=row["folder"],
             kind=row["kind"],
             file_id=row["file_id"],
-            ext=row.get("ext") or "",
+            ext=e,
             data=data,
         )
         fields = {"status": "ready", "size_bytes": size}
+        if e:
+            fields["ext"] = e
         if info is not None:
             fields["info"] = info
         return self._update_file(file_id, **fields)
@@ -287,7 +376,12 @@ class BoundFileSystem:
             raise ExternalError("invalid_kind")
         folder = _KIND_FOLDER[kind]
         fid = file_id or new_file_id()
-        e = sanitize_ext(ext) if ext is not None else ext_from_name(original_name or remote_path or url)
+        e = infer_ext(
+            name=original_name or remote_path or url or "",
+            mime=mime_type or "",
+            data=data,
+            ext=ext,
+        )
         full, size = self._write_bytes(folder=folder, kind=kind, file_id=fid, ext=e, data=data)
         return self.register_file(
             file_id=fid,
@@ -374,20 +468,7 @@ class BoundFileSystem:
             mime_type = attachment.get("contentType")
         if mime_type is not None:
             mime_type = ext_str("mime_type", mime_type)
-        e = ext_from_name(file_name)
-        if not e and mime_type:
-            mime_map = {
-                "image/jpeg": ".jpg",
-                "image/png": ".png",
-                "image/gif": ".gif",
-                "image/webp": ".webp",
-                "audio/ogg": ".ogg",
-                "audio/mpeg": ".mp3",
-                "audio/wav": ".wav",
-                "video/mp4": ".mp4",
-                "application/pdf": ".pdf",
-            }
-            e = sanitize_ext(mime_map.get(mime_type.split(";")[0].strip(), ""))
+        e = infer_ext(name=file_name, mime=mime_type or "")
         stored_url = attachment.get("url")
         if stored_url is not None:
             stored_url = ext_str("url", stored_url) or None

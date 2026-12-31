@@ -1,9 +1,9 @@
 # Public Hermes settings. Put API keys in secret.toml.
 
 [hermes]
-# root =
+root = "/Users/lepton/.hermes/hermes-agent"
+python = "/Users/lepton/.hermes/installs/fb5faf1461d8b559/environments/4f5cd8d8217a42deb8cd1bcea11093c2/venv/bin/python"
 # workspace =
-# python =
 
 [model]
 provider = "custom"
@@ -17,8 +17,13 @@ context_window = 65536
 max_output = 8192
 
 [voice]
-reply_mode = "off"
+reply_mode = "voice_only"
+delivery_method = "voice"
+live = false
+
+[media]
+video = false
 
 [config]
 memory_enabled = true
-disabled_toolsets = []
+disabled_toolsets = ["video", "video_gen"]

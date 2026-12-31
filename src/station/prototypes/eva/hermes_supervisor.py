@@ -10,9 +10,10 @@ from station import logger
 from station.errors import ExternalError
 from station.config.config import merge_nested
 from station.prototypes.boundary import ext_bool, ext_dict, ext_int, ext_list, ext_str
-from station.prototypes.hermes.config import HermesLaunchSettings, hermes_home_path
-from station.prototypes.hermes.gateway_client import HermesGatewayProcess
-from station.prototypes.hermes.prototype import HermesPrototype
+from station.prototypes.cli_tools import PrototypeCli
+from station.prototypes.hermes.boot import boot_hermes_process
+from station.prototypes.hermes.config import HermesLaunchSettings
+from station.prototypes.hermes.config_write import hermes_config_payload
 
 hermes_chat_context = contextvars.ContextVar("grok_hermes_chat", default=None)
 
@@ -313,6 +314,11 @@ class GrokHermesSupervisor:
         gateway = getattr(self, "_hermes_gateway", None)
         return gateway is not None and gateway.proc is not None and gateway.proc.returncode is None
 
+    def _model_process_down(self):
+        if not getattr(self, "_hermes_started_once", False):
+            return False
+        return not self._gateway_running()
+
     async def _stop_hermes_process(self):
         drains = list(self._hermes_drains.values())
         self._hermes_drains = {}
@@ -328,22 +334,13 @@ class GrokHermesSupervisor:
 
     async def _start_hermes_gateway(self):
         settings = self._worker_settings()
-        Path(settings.workspace_dir).expanduser().mkdir(parents=True, exist_ok=True)
-        hermes_home = hermes_home_path(self.storage_dir)
-        HermesPrototype.__new__(HermesPrototype)._write_hermes_config(
-            hermes_home=hermes_home,
+        gateway, _hermes_home = await boot_hermes_process(
             settings=settings,
+            storage_dir=self.storage_dir,
         )
-        gateway = HermesGatewayProcess(settings=settings, hermes_home=hermes_home)
-        await gateway.start()
         self._hermes_settings = settings
         self._hermes_gateway = gateway
-        logger.info(
-            "Grok hermes worker started model_id=%s provider=%s model=%s",
-            self.model_id,
-            settings.gateway_provider(),
-            settings.model,
-        )
+        self._hermes_started_once = True
         return gateway
 
     async def _ensure_hermes_gateway(self):
@@ -820,7 +817,7 @@ class GrokHermesSupervisor:
     def _public_worker_config(self, settings):
         secret = settings.api_key or settings.local_llm_api_key or ""
         toolsets = [part for part in settings.tui_toolsets().split(",") if part]
-        payload = HermesPrototype.__new__(HermesPrototype)._hermes_config_payload(settings)
+        payload = hermes_config_payload(settings, storage_dir=self.storage_dir)
         return {
             "model": settings.model,
             "provider": settings.gateway_provider(),
@@ -945,4 +942,4 @@ class GrokHermesSupervisor:
     async def stop(self):
         await self._quiesce()
         await self._close_hermes_supervisor()
-        return await super().stop()
+        return await PrototypeCli.stop(self)

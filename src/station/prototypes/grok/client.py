@@ -4,8 +4,11 @@ import json
 import mimetypes
 import os
 import re
+import tomllib
 
 from station import logger
+from station.prototypes.boundary import ext_dict, ext_str
+from station.prototypes.dependencies import require_command
 from station.prototypes.gateway_process import gateway_subprocess_kwargs
 from station.prototypes.jsonrpc_process import JsonLineRpcProcess
 from station.timeouts import long_io_timeout_s, turn_timeout_s, wait
@@ -44,6 +47,25 @@ def parse_device_login(text):
         if hyphen:
             code = hyphen.group(0)
     return url, code
+
+
+GROK_CLI_REQUIRED = "grok is required on PATH, or set grok.command. Install the unified CLI (version 2.*)."
+
+
+async def require_unified_grok(settings):
+    require_command(settings.command, GROK_CLI_REQUIRED)
+    proc = await asyncio.create_subprocess_exec(
+        *settings.command,
+        "--version",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=settings.child_env(),
+    )
+    stdout, stderr = await wait(proc.communicate(), long_io_timeout_s(), "grok version")
+    text = (stdout or b"").decode("utf-8", "replace")
+    if proc.returncode != 0 or not is_unified_cli(text):
+        detail = (stderr or b"").decode("utf-8", "replace").strip() or text.strip()
+        raise RuntimeError("unified grok CLI 2.* is required, got %r (%s)" % (text.strip(), detail))
 
 
 def auth_method_id(methods, *, has_api_key):
@@ -111,11 +133,6 @@ def stop_reply(result, text):
     if not reason or reason == "end_turn":
         return "Grok turn finished."
     return "Grok run %s." % reason
-
-
-def parse_model_list(text):
-    models, _default_model = parse_model_catalog(text)
-    return models
 
 
 def parse_model_catalog(text):
@@ -194,10 +211,8 @@ class GrokGateway(JsonLineRpcProcess):
         self._update_handler = None
 
     async def start(self):
-        if not self.settings.command:
-            raise RuntimeError("grok is required on PATH, or set grok.command. Install the unified CLI (version 2.*).")
+        await require_unified_grok(self.settings)
         os.makedirs(self.settings.grok_home, exist_ok=True)
-        await self._require_unified_cli()
         os.makedirs(self.settings.workspace_dir, exist_ok=True)
         _write_private_config(self.settings.grok_home)
         self.proc = await asyncio.create_subprocess_exec(
@@ -298,20 +313,6 @@ class GrokGateway(JsonLineRpcProcess):
             return
         raise GrokAuthRequired(AUTH_HINT)
 
-    async def _require_unified_cli(self):
-        proc = await asyncio.create_subprocess_exec(
-            *self.settings.command,
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=self.settings.child_env(),
-        )
-        stdout, stderr = await wait(proc.communicate(), long_io_timeout_s(), "grok version")
-        text = (stdout or b"").decode("utf-8", "replace")
-        if proc.returncode != 0 or not is_unified_cli(text):
-            detail = (stderr or b"").decode("utf-8", "replace").strip() or text.strip()
-            raise RuntimeError("unified grok CLI 2.* is required, got %r (%s)" % (text.strip(), detail))
-
     async def _on_frame(self, frame):
         if not isinstance(frame, dict):
             return
@@ -379,34 +380,74 @@ async def list_grok_models(settings):
     return parse_model_catalog((stdout or b"").decode("utf-8", "replace"))
 
 
-def parse_grok_about(text):
-    fields = {}
-    for line in (text or "").splitlines():
-        parts = re.split(r"\s{2,}", line.strip(), maxsplit=1)
-        if len(parts) != 2:
+def _jwt_claim(token, name):
+    parts = token.split(".")
+    if len(parts) < 2:
+        return ""
+    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+    payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    payload = ext_dict("jwt payload", payload)
+    value = payload.get(name)
+    if value is None:
+        return ""
+    return ext_str(name, value)
+
+def _grok_auth_provider_command(settings):
+    path = os.path.join(settings.grok_home, ".grok", "config.toml")
+    if not os.path.isfile(path):
+        return ""
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    data = ext_dict("grok config", data)
+    auth = data.get("auth")
+    if auth is None:
+        return ""
+    auth = ext_dict("grok config auth", auth)
+    return ext_str("auth_provider_command", auth.get("auth_provider_command"), default="")
+
+def _oauth_from_auth_file(settings):
+    path = settings.auth_path()
+    if not os.path.isfile(path):
+        return "", ""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    data = ext_dict("grok auth", data)
+    for entry in data.values():
+        entry = ext_dict("grok auth session", entry)
+        token = ext_str("grok auth key", entry.get("key"), default="")
+        if not token:
             continue
-        label, value = parts[0].strip(), parts[1].strip()
-        if label and value:
-            fields[label] = value
-    return fields
+        user_id = ext_str("grok auth user_id", entry.get("user_id"), default="")
+        if not user_id:
+            user_id = _jwt_claim(token, "user_id") or _jwt_claim(token, "sub")
+        return token, user_id
+    return "", ""
 
-
-async def grok_about(settings):
-    proc = await asyncio.create_subprocess_exec(
-        *settings.command,
-        "--no-auto-update",
-        "about",
-        cwd=settings.workspace_dir,
-        env=settings.child_env(),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await wait(proc.communicate(), long_io_timeout_s(), "grok about")
-    text = (stdout or b"").decode("utf-8", "replace")
-    if proc.returncode != 0:
-        detail = (stderr or stdout or b"").decode("utf-8", "replace").strip()
-        raise RuntimeError(detail or "grok about failed")
-    return text
+async def load_grok_oauth(settings):
+    command = _grok_auth_provider_command(settings)
+    if command:
+        proc = await asyncio.create_subprocess_exec(
+            command,
+            cwd=settings.workspace_dir,
+            env=settings.child_env(),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await wait(proc.communicate(), long_io_timeout_s(), "grok auth provider")
+        if proc.returncode != 0:
+            detail = (stderr or stdout or b"").decode("utf-8", "replace").strip()
+            raise RuntimeError(detail or "grok auth provider failed")
+        text = (stdout or b"").decode("utf-8", "replace").strip()
+        if text.startswith("{"):
+            payload = ext_dict("grok auth provider", json.loads(text))
+            token = ext_str("access_token", payload.get("access_token"), default="")
+        else:
+            token = text
+        if not token:
+            raise RuntimeError("grok auth provider returned no access_token")
+        user_id = _jwt_claim(token, "user_id") or _jwt_claim(token, "sub")
+        return token, user_id
+    return _oauth_from_auth_file(settings)
 
 
 async def run_grok_login(settings, on_text):
@@ -431,9 +472,14 @@ async def run_grok_login(settings, on_text):
             chunks.append(text)
             await on_text("".join(chunks))
 
-    await asyncio.gather(read_stream(proc.stdout), read_stream(proc.stderr))
-    code = await proc.wait()
-    return code, "".join(chunks)
+    try:
+        await asyncio.gather(read_stream(proc.stdout), read_stream(proc.stderr))
+        code = await proc.wait()
+        return code, "".join(chunks)
+    except asyncio.CancelledError:
+        proc.kill()
+        await proc.wait()
+        raise
 
 
 async def run_grok_logout(settings):

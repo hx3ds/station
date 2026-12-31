@@ -3,6 +3,7 @@ import time
 from dataclasses import dataclass, field
 
 from station import logger
+from station.errors import ExternalError
 from station.prototypes.copyfmt import copy_commands, copy_span
 from station.prototypes.model_config import CONFIG_POLICY_HINT, SECRET_DELETE_HINT
 from station.runtime import values
@@ -175,7 +176,7 @@ class PrototypeDeviceAuth:
         server = self.app["config"].server
         if key == "gpt":
             return server.login_device_burst_gpt
-        return server.login_device_burst_grok
+        raise ExternalError("unknown device login burst: %s" % key)
 
     async def _run_device_auth(
         self,

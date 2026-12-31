@@ -3,7 +3,8 @@ from dataclasses import dataclass, field
 
 from station import logger
 from station.client.retry import is_retryable_error
-from station.prototypes.chat_history import clear_chat_history
+from station.prototypes.chat_history import clear_chat_history, list_started_chats, load_session_id
+from station.prototypes.cli_tools import PrototypeCli
 from station.timeouts import process_stop_timeout_s, BoundedLock, wait
 
 @dataclass(slots=True)
@@ -78,6 +79,7 @@ class PrototypeBridgeWorker:
             raise
         except Exception as e:
             self._on_bridge_worker_error(state)
+            await self._after_bridge_worker_error(e, gateway)
             self._log_worker_error(e, acct_id=acct_id, chat_id=chat_id, where=self._bridge_worker_name)
             try:
                 await self.send_outbound(
@@ -94,11 +96,20 @@ class PrototypeBridgeWorker:
             async with state.guard:
                 if state.worker_task is current_task:
                     state.worker_task = None
-                if self._bridge_worker_should_respawn(state):
-                    self._ensure_worker(state=state, gateway=gateway, chat_id=chat_id, acct_id=acct_id)
+                respawn = self._bridge_worker_should_respawn(state)
+            if respawn:
+                refreshed = getattr(self, "_ensure_gateway", None)
+                if refreshed is not None:
+                    gateway = await refreshed()
+                async with state.guard:
+                    if state.worker_task is None and self._bridge_worker_should_respawn(state):
+                        self._ensure_worker(state=state, gateway=gateway, chat_id=chat_id, acct_id=acct_id)
 
     def _on_bridge_worker_error(self, state):
         state.busy = False
+
+    async def _after_bridge_worker_error(self, error, gateway):
+        return
 
     def _log_worker_error(self, error, *, acct_id, chat_id, where):
         if is_retryable_error(error):
@@ -157,6 +168,44 @@ class PrototypeBridgeWorker:
             return merge_one(messages[0])
         return merge_many(messages)
 
+    def _merge_media_turn(self, messages, *, media_of):
+        text_parts = []
+        media = []
+        reply_with_voice = False
+        reply_to = ""
+        for index, item in enumerate(messages, start=1):
+            text_parts.append(self._queued_followup_label(index, item.message))
+            media.extend(media_of(item))
+            reply_with_voice = reply_with_voice or item.reply_with_voice
+            if not reply_to and item.reply_to:
+                reply_to = item.reply_to
+        return "\n\n".join(text_parts), media, reply_with_voice, reply_to
+
+    def _started_chat_ids(self):
+        for chat in list_started_chats(self.storage_dir):
+            acct_id = chat.get("acct_id") or ""
+            chat_id = chat.get("chat_id") or ""
+            if acct_id and chat_id:
+                yield acct_id, chat_id
+
+    async def _apply_started_chats(self, op, *, fail_label):
+        gateway = self._gateway
+        if gateway is None:
+            return
+        for acct_id, chat_id in self._started_chat_ids():
+            try:
+                await op(gateway, acct_id, chat_id)
+            except Exception as e:
+                logger.error(
+                    "%s failed model_id=%s acct_id=%s chat_id=%s error=%s",
+                    fail_label,
+                    self.model_id,
+                    acct_id,
+                    chat_id,
+                    e,
+                    exc_info=e,
+                )
+
     async def _unbind_chat_session(self, *, chat_id, acct_id):
         state = await self._get_chat_state(acct_id=acct_id, chat_id=chat_id)
         async with state.guard:
@@ -204,11 +253,13 @@ class PrototypeBridgeWorker:
                 await wait(task, process_stop_timeout_s(), "bridge worker stop")
             except asyncio.CancelledError:
                 pass
-        await super()._stop_chat(chat_id=chat_id, acct_id=acct_id)
+        await PrototypeCli._stop_chat(self, chat_id=chat_id, acct_id=acct_id)
 
     async def _restart_chat(self, *, chat_id, acct_id):
         if not acct_id or not chat_id:
             return
         session_id = await self._unbind_chat_session(chat_id=chat_id, acct_id=acct_id)
+        if not session_id:
+            session_id = load_session_id(self.storage_dir, acct_id, chat_id)
         await self._drop_backend_session(session_id=session_id, chat_id=chat_id, acct_id=acct_id)
         clear_chat_history(self.storage_dir, acct_id, chat_id)

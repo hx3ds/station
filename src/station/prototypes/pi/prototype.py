@@ -3,7 +3,8 @@ from pathlib import Path
 from station import logger
 from station.errors import ExternalError
 from station.prototypes.copyfmt import copy_value
-from station.prototypes.effort import effort_saved_text, effort_status_text, effort_usage, match_effort
+from station.prototypes.dependencies import require_command, require_ffmpeg_for_voice
+from station.prototypes.effort import PrototypeEffort, effort_saved_text, effort_status_text, effort_usage, match_effort
 from station.prototypes.gateway_lifecycle import PrototypeGateway
 from station.prototypes.launch_settings import extra_env_has_provider_key
 from station.prototypes.model_config import PrototypeModelConfig, load_overlay
@@ -15,7 +16,7 @@ from .config import PiLaunchSettings
 from .gateway_client import PiGatewayProcess
 from .worker import PiWorker
 
-class PiPrototype(PrototypeModelConfig, PiAttachments, PiWorker, PrototypeSpeech, PrototypeGateway, Prototype):
+class PiPrototype(PrototypeEffort, PrototypeModelConfig, PiAttachments, PiWorker, PrototypeSpeech, PrototypeGateway, Prototype):
     def __init__(self, app, prototype_id, model_id, model_settings=None, *, config_file=None, secret_file=None):
         super().__init__(
             app,
@@ -60,6 +61,14 @@ class PiPrototype(PrototypeModelConfig, PiAttachments, PiWorker, PrototypeSpeech
     def _config_requires_key(self, settings):
         return not extra_env_has_provider_key(settings.extra_env)
 
+    async def _check_dependencies(self):
+        settings = self._build_settings()
+        require_command(
+            settings.command,
+            "Pi binary not found. Build the pi monorepo, install the pi CLI, or set pi.command.",
+        )
+        require_ffmpeg_for_voice(settings.voice_reply_mode)
+
     async def _start_gateway_locked(self):
         settings = self._build_settings()
         Path(settings.workspace_dir).expanduser().mkdir(parents=True, exist_ok=True)
@@ -73,9 +82,6 @@ class PiPrototype(PrototypeModelConfig, PiAttachments, PiWorker, PrototypeSpeech
             settings.workspace_dir,
         )
         return gateway
-
-    def _effort_supported(self):
-        return True
 
     def _settings_extra_lines(self):
         lines = list(super()._settings_extra_lines())
@@ -114,6 +120,21 @@ class PiPrototype(PrototypeModelConfig, PiAttachments, PiWorker, PrototypeSpeech
         process.settings = settings
         await process.set_thinking_level(level)
         return effort_saved_text(level)
+
+    async def _after_overlay_change(self, previous=None):
+        if previous is None:
+            previous = self._settings
+        self._settings = None
+        nxt = self._build_settings()
+        restart = False
+        if previous is not None and previous.model != nxt.model:
+            restart = True
+        if restart and self._gateway is not None:
+            await self._restart_gateway()
+            return
+        self._settings = nxt
+        if self._gateway is not None:
+            self._gateway.settings = nxt
 
     async def _handle_kind_command(self, *, cmd, args, chat_id, acct_id, reply_to, model_settings, platform="", chat_type=""):
         return cmd == "/start"

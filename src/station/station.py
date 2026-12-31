@@ -2,7 +2,8 @@ import asyncio
 import os
 import signal
 import time
-import aiohttp
+from contextlib import suppress
+
 from aiohttp import web
 from station.client.context import ClientContext
 from station.database.consul_state import apply_consul_prototype
@@ -11,6 +12,7 @@ from station.client.retry import apply_retry_config, client_connector, client_se
 from station.runtime import apply_runtime
 from station.access import require_service_address, set_service_env
 from station.config.config import Config, require_config_path
+from station.prototypes.fs_paths import abs_fs_root
 from station.config.reload import apply_reloaded_config, reload_from_disk
 from station.database.database import create_database, wipe_station_runtime_data
 from station.api.routes import Routes
@@ -23,6 +25,7 @@ from station.conductor.handlers import ensure_local_conductor
 from station.gateway_processes import GatewayProcessRegistry
 from station.tenants import Tenant, TenantRegistry, TokenState
 from station.timeouts import BoundedLock, http_timeout
+from station.api.send_route import register_send_route
 from station.prototypes.registry import register_kind
 
 from station import logger
@@ -74,7 +77,7 @@ class Station:
         if db_path is not None:
             self.config.database.path = db_path
         if fs_root is not None:
-            self.config.fs_root = fs_root
+            self.config.fs_root = abs_fs_root(fs_root)
         hosted = self.config.hosted_prototypes
         single_overrides = (
             prototype_id is not None
@@ -265,7 +268,8 @@ class Station:
         apply_runtime(self.config.server)
         session = None
         try:
-            fs_root = self.config.fs_root
+            fs_root = abs_fs_root(self.config.fs_root)
+            self.config.fs_root = fs_root
             if not fs_root:
                 raise ExternalError("FS_ROOT is required")
             os.makedirs(fs_root, exist_ok=True)
@@ -373,10 +377,13 @@ class Station:
             self.app["instance_lock"] = BoundedLock(where="instance")
             self.app["instance_runtime"] = {}
             self.app["gateway_processes"] = GatewayProcessRegistry()
+            from station.api.instances import check_hosted_prototype_dependencies
+            await check_hosted_prototype_dependencies(self.app)
 
             Routes(self.app)
             setup_recorder_routes(self.app)
             self.app.router.add_get("/healthz", self.handle_health)
+            register_send_route(self.app)
             if self.config.station_app:
                 mount_station_app(self.app)
 
@@ -393,7 +400,44 @@ class Station:
                     log_caught(logger, close_err, where="startup session close")
             raise
 
-    def start(self):
+    async def _serve(self, app, backlog, after_listen):
+        runner = web.AppRunner(
+            app,
+            handle_signals=True,
+            access_log=None,
+            shutdown_timeout=60.0,
+            keepalive_timeout=75.0,
+        )
+        await runner.setup()
+        site = web.TCPSite(
+            runner,
+            self.config.host,
+            self.config.port,
+            backlog=backlog,
+        )
+        try:
+            await site.start()
+            self.logger.info(
+                "station listening host=%s port=%s",
+                self.config.host,
+                self.config.port,
+            )
+            if after_listen is not None:
+                code = await after_listen()
+                if code:
+                    raise SystemExit(code)
+            self.logger.info(
+                "station up host=%s port=%s",
+                self.config.host,
+                self.config.port,
+            )
+            print("-" * 72, flush=True)
+            while True:
+                await asyncio.sleep(3600)
+        finally:
+            await runner.cleanup()
+
+    def start(self, *, after_listen=None):
         try:
             import uvloop
 
@@ -413,11 +457,22 @@ class Station:
             self.config.env,
             self.config.station_app,
         )
-        web.run_app(
-            app,
-            host=self.config.host,
-            port=self.config.port,
-            loop=loop,
-            backlog=backlog,
-            access_log=None,
-        )
+        main_task = loop.create_task(self._serve(app, backlog, after_listen))
+        try:
+            loop.run_until_complete(main_task)
+        except (web.GracefulExit, KeyboardInterrupt):
+            pass
+        finally:
+            try:
+                if not main_task.done():
+                    main_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        loop.run_until_complete(main_task)
+            finally:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.close()

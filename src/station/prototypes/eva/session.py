@@ -59,6 +59,13 @@ def save_model_session(storage_dir, session):
     )
 
 
+def clear_model_session(storage_dir):
+    path = model_session_path(storage_dir)
+    if not os.path.lexists(path):
+        return
+    os.remove(path)
+
+
 def session_fingerprint(settings, instructions, tools):
     body = {
         "model": settings.model,

@@ -1,0 +1,68 @@
+# Public Anya settings. Put API keys in secret.toml.
+# Anya is the agent. Hermes is the engine. Chat intake follows Eva's shared unread turn.
+
+[memory]
+unit_size = 2048
+index_size = 256
+max_working_memory_units = 16
+tokenizer_name = "Qwen/Qwen3-235B-A22B-Instruct-2507"
+allow_download = true
+tokenizer_dir = "tokenizers_cache"
+
+[memory.search]
+limit = 30
+
+[hermes]
+root = "/Users/lepton/.hermes/hermes-agent"
+python = "/Users/lepton/.hermes/installs/fb5faf1461d8b559/environments/4f5cd8d8217a42deb8cd1bcea11093c2/venv/bin/python"
+# workspace =
+
+[model]
+provider = "custom"
+model = ""
+approvals_mode = "off"
+reasoning_effort = "none"
+
+[local_llm]
+base_url = ""
+context_window = 65536
+max_output = 2048
+
+[voice]
+reply_mode = "voice_only"
+delivery_method = "voice"
+live = false
+
+[media]
+video = false
+
+[history]
+# When enabled, each Anya model request and response is appended to
+# {storage}/anya/llm_history.jsonl. The switch is read when the gateway starts.
+enabled = true
+fetch_n = 20
+max_turns = 100
+max_mb = 200
+
+[limits]
+unread_limit = 50
+
+[config]
+memory_enabled = false
+disabled_toolsets = ["memory", "video", "video_gen"]
+
+[config.security]
+allow_private_urls = true
+
+[config.plugins]
+enabled = ["station-chat", "anya"]
+
+[config.onboarding]
+profile_build = "off"
+
+[prop]
+enabled = true
+url = "http://127.0.0.1:8766"
+root = "prop"
+python = ""
+autostart = true

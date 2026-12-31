@@ -103,16 +103,6 @@ def merge_attachments(existing, new_items):
     merged.extend(normalize_attachments(new_items))
     return merged
 
-def find_attachment(attachments, *, types=None, require_file_id=False):
-    allowed_types = set(types) if types else None
-    for att in normalize_attachments(attachments):
-        if allowed_types and att.get("type") not in allowed_types:
-            continue
-        if require_file_id and not att.get("file_id"):
-            continue
-        return att
-    return None
-
 def attachment_type_for_method(method):
     return ATTACHMENT_METHOD_TO_TYPE.get(method)
 

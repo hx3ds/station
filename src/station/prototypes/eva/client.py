@@ -12,7 +12,7 @@ from station import logger
 from station.runtime import values
 from station.client.retry import client_connector, client_session
 from station.errors import ExternalError
-from station.prototypes.boundary import ext_dict, ext_float, ext_list, ext_str
+from station.prototypes.boundary import ext_dict, ext_list, ext_str
 from station.prototypes.copyfmt import copy_span
 from station.prototypes.chat_history import prefix_content
 from station.prototypes.cli_tools import redact_tool_text
@@ -29,6 +29,12 @@ from station.prototypes.eva.tools import (
     parse_response_function_calls,
     response_tools,
     turn_instructions,
+)
+from station.prototypes.xai_usage import (
+    XAI_BILLING_URL,
+    XAI_SETTINGS_URL,
+    format_xai_usage_text,
+    xai_billing_headers,
 )
 
 OPENAI_API_URL = "https://api.openai.com/v1"
@@ -199,6 +205,7 @@ async def complete_chat(
     prior_items=None,
     prior_response_id="",
     capture=None,
+    instructions=None,
 ):
     token = access_token or settings.api_key
     if not token:
@@ -218,7 +225,7 @@ async def complete_chat(
     messages = []
     system_parts = []
     if tools is not None:
-        system_parts.append(turn_instructions(tools))
+        system_parts.append(instructions if instructions is not None else turn_instructions(tools))
     if settings.system_prompt:
         system_parts.append(settings.system_prompt)
     if system_parts:
@@ -2270,87 +2277,6 @@ async def generate_video(
         last_status,
     )
 
-GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
-GROK_SETTINGS_URL = "https://cli-chat-proxy.grok.com/v1/settings"
-
-def _money_val(obj):
-    if obj is None:
-        return None
-    if type(obj) is dict:
-        val = ext_dict("billing money value", obj).get("val")
-        if val is None:
-            return None
-        return ext_float("billing money val", val)
-    return ext_float("billing money value", obj)
-
-def _format_usage_reply(data, *, plan_name=""):
-    data = ext_dict('billing response', data)
-    config = data.get("config")
-    config = ext_dict('billing config', config)
-
-    used = config.get("creditUsagePercent")
-    if used is None:
-        on_demand_used = _money_val(config.get("onDemandUsed"))
-        on_demand_cap = _money_val(config.get("onDemandCap"))
-        if on_demand_cap and on_demand_cap > 0 and on_demand_used is not None:
-            used = (on_demand_used / on_demand_cap) * 100.0
-        else:
-            used = 0.0
-    used = float(ext_float("creditUsagePercent", used))
-    remaining = max(0.0, 100.0 - used)
-
-    period = config.get("currentPeriod")
-    resets = ""
-    if period is not None:
-        period = ext_dict('billing currentPeriod', period)
-        end = period.get("end")
-        if end is not None:
-            end = ext_str('billing currentPeriod.end', end, strip=False)
-            resets = end.strip()
-    if not resets:
-        end = config.get("billingPeriodEnd")
-        if end is not None:
-            end = ext_str('billing billingPeriodEnd', end, strip=False)
-            resets = end.strip()
-
-    lines = []
-    if plan_name:
-        lines.append("Plan: %s" % plan_name)
-    lines.append("Grok weekly usage: %.0f%% used (%.0f%% left)" % (used, remaining))
-    if resets:
-        lines.append("Resets: %s" % resets)
-
-    products = config.get("productUsage")
-    if products is not None:
-        products = ext_list('billing productUsage', products)
-        parts = []
-        for item in products:
-            item = ext_dict('billing productUsage item', item)
-            name = item.get("product")
-            name = ext_str('billing productUsage product', name, strip=False)
-            name = name.strip()
-            if not name:
-                continue
-            pct = item.get("usagePercent")
-            if pct is None:
-                parts.append(name)
-                continue
-            pct = float(ext_float("billing usagePercent", pct))
-            parts.append("%s %.0f%%" % (name, pct))
-        if parts:
-            lines.append("By product: %s" % ", ".join(parts))
-
-    on_demand_used = _money_val(config.get("onDemandUsed"))
-    on_demand_cap = _money_val(config.get("onDemandCap"))
-    prepaid = _money_val(config.get("prepaidBalance"))
-    if on_demand_used is not None or on_demand_cap is not None:
-        used_s = "%.0f" % on_demand_used if on_demand_used is not None else "?"
-        cap_s = "%.0f" % on_demand_cap if on_demand_cap is not None else "?"
-        lines.append("Extra credits: %s / %s" % (used_s, cap_s))
-    if prepaid is not None and prepaid > 0:
-        lines.append("Prepaid balance: %.0f" % prepaid)
-    return "\n".join(lines)
-
 def _codex_window_line(label, window):
     if type(window) is not dict:
         return ""
@@ -2426,20 +2352,19 @@ async def fetch_usage(*, session, access_token, max_attempts=3):
     if not token:
         return "Grok usage requires OAuth sign-in (not an API key). Use %s." % copy_span("/login")
 
-    headers = _auth_headers(token)
-    headers["X-XAI-Token-Auth"] = "xai-grok-cli"
+    headers = xai_billing_headers(token)
     timeout = aiohttp.ClientTimeout(total=30, connect=10, sock_connect=10, sock_read=20)
     last_error = ""
     attempts = max(1, max_attempts)
     plan_name = ""
 
     for attempt in range(1, attempts + 1):
-        active, owns_session = await _open_session(session, timeout, url=GROK_SETTINGS_URL)
+        active, owns_session = await _open_session(session, timeout, url=XAI_SETTINGS_URL)
         try:
-            blocked = await begin_provider_call(GROK_BILLING_URL)
+            blocked = await begin_provider_call(XAI_BILLING_URL)
             if blocked:
                 return blocked
-            async with active.get(GROK_SETTINGS_URL, headers=headers, timeout=timeout) as settings_resp:
+            async with active.get(XAI_SETTINGS_URL, headers=headers, timeout=timeout) as settings_resp:
                 settings_data, _ = await _read_json_body(settings_resp)
                 if settings_resp.status < 400 and settings_data is not None:
                     settings_data = ext_dict('settings response', settings_data)
@@ -2448,21 +2373,18 @@ async def fetch_usage(*, session, access_token, max_attempts=3):
                         tier = ext_str('subscription_tier_display', tier, strip=False)
                     plan_name = (tier or "").strip()
 
-            async with active.get(GROK_BILLING_URL, headers=headers, timeout=timeout) as resp:
+            async with active.get(XAI_BILLING_URL, headers=headers, timeout=timeout) as resp:
                 data, raw = await _read_json_body(resp)
                 if resp.status >= 400:
                     msg = _error_message(data, raw, resp)
                     if resp.status in {401, 403}:
                         return "Grok usage failed: sign in again with %s (%s %s)" % (copy_span("/login"), resp.status, msg)
                     if resp.status == 429:
-                        limited = await provider_limit_message(GROK_BILLING_URL, resp, data, raw)
+                        limited = await provider_limit_message(XAI_BILLING_URL, resp, data, raw)
                         if limited:
                             return limited
                     return "Grok usage failed: %s %s" % (resp.status, msg)
-                try:
-                    return _format_usage_reply(data, plan_name=plan_name)
-                except (TypeError, ValueError) as e:
-                    return "Grok usage failed: unexpected billing payload (%s)" % e
+                return format_xai_usage_text(data, plan_name=plan_name)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2480,7 +2402,7 @@ async def fetch_usage(*, session, access_token, max_attempts=3):
                 return "Grok usage failed: %s" % last_error
             await asyncio.sleep(0.35 * attempt)
         finally:
-            await end_provider_call(GROK_BILLING_URL)
+            await end_provider_call(XAI_BILLING_URL)
             if owns_session:
                 await active.close()
 

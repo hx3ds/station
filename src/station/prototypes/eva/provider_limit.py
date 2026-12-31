@@ -12,6 +12,7 @@ CODEX_HOST = "chatgpt.com"
 
 _acct = contextvars.ContextVar("eva_provider_acct", default="")
 _hold = contextvars.ContextVar("eva_provider_hold", default=None)
+_codex_limits = contextvars.ContextVar("eva_codex_limits", default=(4, 30))
 
 
 def bind_provider_account(acct_id):
@@ -20,6 +21,19 @@ def bind_provider_account(acct_id):
 
 def reset_provider_account(token):
     _acct.reset(token)
+
+
+def bind_codex_limits(inflight, pause_seconds):
+    return _codex_limits.set((inflight, pause_seconds))
+
+
+def reset_codex_limits(token):
+    _codex_limits.reset(token)
+
+
+def _codex_limit_values():
+    inflight, pause_seconds = _codex_limits.get()
+    return inflight, pause_seconds
 
 
 def _host(url):
@@ -136,7 +150,7 @@ class ProviderLimits:
             if codex and self._codex_need_probe:
                 probe = True
                 self._codex_need_probe = False
-            elif codex and self._codex_inflight >= values.codex_inflight:
+            elif codex and self._codex_inflight >= _codex_limit_values()[0]:
                 return "ChatGPT sign-in from this station is temporarily busy."
             if acct:
                 self._inflight[acct] = self._inflight.get(acct, 0) + 1
@@ -176,7 +190,7 @@ class ProviderLimits:
                 seconds = self._backoff_seconds(acct, headers)
                 self._until[acct] = time.monotonic() + seconds
             if scope == "host" and host == CODEX_HOST:
-                pause = _retry_after_seconds(headers, values.codex_pause_seconds)
+                pause = _retry_after_seconds(headers, _codex_limit_values()[1])
                 self._codex_until = time.monotonic() + pause
                 self._codex_need_probe = True
         logger.warning(

@@ -20,7 +20,7 @@ class PrototypeFS:
 
     @property
     def storage_dir(self):
-        p = model_dir(self.fs_root, self.prototype_id, self.model_id)
+        p = os.path.realpath(model_dir(self.fs_root, self.prototype_id, self.model_id))
         os.makedirs(p, exist_ok=True)
         return p
 

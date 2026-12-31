@@ -5,11 +5,13 @@ from dataclasses import dataclass, field
 from station.access import require_service_address, set_service_env, set_service_suffix
 from station.errors import ExternalError
 from station.prototypes.boundary import ext_bool, ext_dict, ext_int, ext_list, ext_require, ext_str, parse_env_float, parse_env_int
+from station.prototypes.fs_paths import abs_fs_root
 
 DEFAULT_CONSUL_URL = "https://api.sokoyuku.com"
 DEFAULT_FS_ROOT = "fs"
 DEFAULT_SERVER_HOST = "localhost"
 DEFAULT_SERVER_PORT = 8880
+DEFAULT_CONFIG_FILE = "config/station.toml"
 
 def config_basename(path):
     return os.path.basename(str(path).replace("\\", "/").strip())
@@ -32,6 +34,15 @@ def reject_public_secrets(data, label):
         raise ExternalError(
             "%s must not contain %s; put %s in the station secret file" % (label, ", ".join(found), where)
         )
+
+def resolve_station_config_path(path=None):
+    text = (path or "").strip() or (os.environ.get("STATION_CONFIG_FILE") or "").strip()
+    if text:
+        return text
+    if os.path.isfile(DEFAULT_CONFIG_FILE):
+        return DEFAULT_CONFIG_FILE
+    return ""
+
 
 def require_config_path(path, label, *, secret):
     text = str(path).strip()
@@ -85,19 +96,15 @@ class ServerConfig:
     outbound_retry_base_seconds: float = 0.5
     outbound_circuit_failures: int = 5
     outbound_circuit_cooldown_seconds: float = 1.0
-    login_device_burst_grok: int = 5
     login_device_burst_gpt: int = 5
     login_start_wait_seconds: int = 10
     login_device_limit_seconds: int = 5
     login_device_limit_cap_seconds: int = 60
-    codex_inflight: int = 4
-    codex_pause_seconds: int = 30
     account_backoff_cap_seconds: int = 60
     connect_timeout_seconds: int = 10
     io_timeout_seconds: int = 60
     long_io_timeout_seconds: int = 300
     turn_timeout_seconds: int = 1800
-    stream_idle_timeout_seconds: int = 120
     ws_read_timeout_seconds: int = 90
     process_stop_timeout_seconds: int = 5
     lock_timeout_seconds: int = 1800
@@ -130,7 +137,7 @@ class DatabaseConfig:
 class PrototypeConfig:
     id: int | None
     token: str
-    kind: str = "station"
+    kind: str = "echo"
     config_file: str | None = None
     secret_file: str | None = None
     reply_to: bool = False
@@ -158,13 +165,7 @@ class Config:
         self.config_file_path: str | None = None
         self.secret_file_path: str | None = None
 
-        explicit_config_path = None
-        if config_file:
-            explicit_config_path = config_file
-        else:
-            env_config_path = os.environ.get("STATION_CONFIG_FILE")
-            if env_config_path:
-                explicit_config_path = env_config_path
+        explicit_config_path = resolve_station_config_path(config_file)
 
         public_data = {}
         if explicit_config_path:
@@ -197,7 +198,7 @@ class Config:
         self.consul_url = self._get_str("CONSUL_URL", DEFAULT_CONSUL_URL)
         if self.consul_url.strip():
             require_service_address(self.consul_url)
-        self.fs_root = self._get_str("FS_ROOT", DEFAULT_FS_ROOT).strip()
+        self.fs_root = abs_fs_root(self._get_str("FS_ROOT", DEFAULT_FS_ROOT))
         self.host = self._get_str("SERVER_HOST", DEFAULT_SERVER_HOST)
         self.port = self._get_int("SERVER_PORT", DEFAULT_SERVER_PORT)
         self.server = self._load_server_config()
@@ -206,6 +207,7 @@ class Config:
         self.telegram_api_url = self._get_str("TELEGRAM_API_URL", "").strip().rstrip("/")
         self.telegram_webhook_mode = self._get_bool("TELEGRAM_WEBHOOK_MODE", False)
         self.telegram_webhook_secret = self._get_str("TELEGRAM_WEBHOOK_SECRET", "").strip()
+        self.telegram_webhook_check_seconds = self._positive_int("TELEGRAM_WEBHOOK_CHECK_SECONDS", 60)
         self.discord_api_url = self._get_str("DISCORD_API_URL", "").strip().rstrip("/")
         self.whatsapp_cloud_api_url = self._get_str("WHATSAPP_CLOUD_API_URL", "").strip().rstrip("/")
         self.whatsapp_ws_url = self._get_str("WHATSAPP_WS_URL", "").strip()
@@ -349,10 +351,6 @@ class Config:
         if outbound_circuit_cooldown_seconds <= 0:
             raise ExternalError("STATION_OUTBOUND_CIRCUIT_COOLDOWN_SECONDS must be > 0")
 
-        login_device_burst_grok = self._get_int("STATION_LOGIN_DEVICE_BURST_GROK", 5)
-        if login_device_burst_grok <= 0:
-            raise ExternalError("STATION_LOGIN_DEVICE_BURST_GROK must be > 0")
-
         login_device_burst_gpt = self._get_int("STATION_LOGIN_DEVICE_BURST_GPT", 5)
         if login_device_burst_gpt <= 0:
             raise ExternalError("STATION_LOGIN_DEVICE_BURST_GPT must be > 0")
@@ -362,14 +360,11 @@ class Config:
         login_device_limit_cap_seconds = self._positive_int("STATION_LOGIN_DEVICE_LIMIT_CAP_SECONDS", 60)
         if login_device_limit_cap_seconds < login_device_limit_seconds:
             raise ExternalError("STATION_LOGIN_DEVICE_LIMIT_CAP_SECONDS must be >= STATION_LOGIN_DEVICE_LIMIT_SECONDS")
-        codex_inflight = self._positive_int("STATION_CODEX_INFLIGHT", 4)
-        codex_pause_seconds = self._positive_int("STATION_CODEX_PAUSE_SECONDS", 30)
         account_backoff_cap_seconds = self._positive_int("STATION_ACCOUNT_BACKOFF_CAP_SECONDS", 60)
         connect_timeout_seconds = self._positive_int("STATION_CONNECT_TIMEOUT_SECONDS", 10)
         io_timeout_seconds = self._positive_int("STATION_IO_TIMEOUT_SECONDS", 60)
         long_io_timeout_seconds = self._positive_int("STATION_LONG_IO_TIMEOUT_SECONDS", 300)
         turn_timeout_seconds = self._positive_int("STATION_TURN_TIMEOUT_SECONDS", 1800)
-        stream_idle_timeout_seconds = self._positive_int("STATION_STREAM_IDLE_TIMEOUT_SECONDS", 120)
         ws_read_timeout_seconds = self._positive_int("STATION_WS_READ_TIMEOUT_SECONDS", 90)
         process_stop_timeout_seconds = self._positive_int("STATION_PROCESS_STOP_TIMEOUT_SECONDS", 5)
         lock_timeout_seconds = self._positive_int("STATION_LOCK_TIMEOUT_SECONDS", 1800)
@@ -411,19 +406,15 @@ class Config:
             outbound_retry_base_seconds=outbound_retry_base_seconds,
             outbound_circuit_failures=outbound_circuit_failures,
             outbound_circuit_cooldown_seconds=outbound_circuit_cooldown_seconds,
-            login_device_burst_grok=login_device_burst_grok,
             login_device_burst_gpt=login_device_burst_gpt,
             login_start_wait_seconds=login_start_wait_seconds,
             login_device_limit_seconds=login_device_limit_seconds,
             login_device_limit_cap_seconds=login_device_limit_cap_seconds,
-            codex_inflight=codex_inflight,
-            codex_pause_seconds=codex_pause_seconds,
             account_backoff_cap_seconds=account_backoff_cap_seconds,
             connect_timeout_seconds=connect_timeout_seconds,
             io_timeout_seconds=io_timeout_seconds,
             long_io_timeout_seconds=long_io_timeout_seconds,
             turn_timeout_seconds=turn_timeout_seconds,
-            stream_idle_timeout_seconds=stream_idle_timeout_seconds,
             ws_read_timeout_seconds=ws_read_timeout_seconds,
             process_stop_timeout_seconds=process_stop_timeout_seconds,
             lock_timeout_seconds=lock_timeout_seconds,
@@ -452,7 +443,7 @@ class Config:
             raise ExternalError("DB_BACKEND must be either 'sqlite' or 'postgres'")
         return DatabaseConfig(
             backend=backend,
-            path=self._get_str("DB_PATH", "prototype.db"),
+            path=self._get_str("DB_PATH", "db/station.db"),
             dsn=self._get_str("DB_DSN", None, allow_none=True),
             wipe_on_restart=self._get_bool("WIPE_ON_RESTART", False),
         )
@@ -478,8 +469,8 @@ class Config:
             raise ExternalError(f"{label}.token is required")
         kind = ext_str(
             f"{label}.kind",
-            self._field_or_default(raw, "kind", "station"),
-        ) or "station"
+            self._field_or_default(raw, "kind", "echo"),
+        ) or "echo"
         config_file = ext_require(
             f"{label}.config_file",
             self._field_or_default(raw, "config_file", None),

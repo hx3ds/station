@@ -4,9 +4,6 @@ import asyncio
 import concurrent.futures
 
 from station import instant
-from station.database.consul_state import fetch_and_apply_model
-
-
 async def _timestamptz(conn, table, column):
     row = await conn.fetchrow(
         """
@@ -611,12 +608,6 @@ class PostgresDatabase(AsyncDatabase):
 
         self._run_sync(self._with_fresh_conn(_do))
         return self.get_file(file_id, model_id=model_id, include_remote=False)
-
-    async def get_or_fetch_model(self, model_id: str, session, consul_url: str, token: str) -> dict | None:
-        model = await self.get_model(model_id)
-        if model:
-            return model
-        return await fetch_and_apply_model(self, model_id, session, consul_url, token)
 
     async def put_prototype(self, data: dict) -> None:
         prototype_id = data.get("prototype_id")

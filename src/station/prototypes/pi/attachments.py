@@ -41,12 +41,12 @@ class PiAttachments(WorkspaceAttachmentStaging):
             if staged:
                 manifest_lines.append(self._attachment_manifest_line(attachment))
 
-        message = text.strip()
-        if manifest_lines:
-            manifest = self._attachment_manifest_text(manifest_lines, product_name="Pi")
-            message = ("%s\n\n%s" % (message, manifest)).strip() if message else manifest
-        if not message and images:
-            message = "The user sent image attachment(s). Please inspect them."
+        message = self._prompt_with_manifest(
+            text,
+            manifest_lines,
+            product_name="Pi",
+            empty_if_media="The user sent image attachment(s). Please inspect them." if images else "",
+        )
         return message, images
 
     async def _image_content(self, *, attachment, local_path):

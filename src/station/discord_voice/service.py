@@ -24,7 +24,6 @@ def pcm_mono_to_stereo(pcm_mono):
     return audioop.tostereo(pcm_mono, 2, 1.0, 1.0)
 
 class DiscordVoiceConnection:
-    SAMPLE_RATE = 48000
     CHANNELS = 2
     FRAME_SAMPLES = 960
     FRAME_BYTES_STEREO = FRAME_SAMPLES * CHANNELS * 2

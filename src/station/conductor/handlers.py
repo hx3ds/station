@@ -113,12 +113,6 @@ class LocalConductor:
         rejected = self.require_own_prototype(int(stored["prototype_id"]), request)
         return stored, rejected
 
-    async def _reject_other_model(self, request: web.Request, model_id: str) -> web.Response | None:
-        stored = await self.db.get_model(model_id)
-        if stored is None or stored.get("prototype_id") is None:
-            return None
-        return self.require_own_prototype(int(stored["prototype_id"]), request)
-
     async def _reject_other_account(self, request: web.Request, acct_id: str) -> web.Response | None:
         stored = await self.db.get_local_account(acct_id)
         if stored is None or stored.get("prototype_id") is None:
@@ -1052,9 +1046,9 @@ class LocalConductor:
             except Exception as e:
                 await self._note_start_failed(model_id, instance, e)
 
-    async def _ensure_instance(self, *, model_id: str, prototype_id: int, settings: dict, wait_for_start: bool = True) -> Any | None:
+    async def _ensure_instance(self, *, model_id: str, prototype_id: int, settings: dict, wait_for_start: bool = True, require_ready: bool = True) -> Any | None:
         from station.api.instances import precheck_prototype
-        if not await precheck_prototype(self.app, prototype_id):
+        if require_ready and not await precheck_prototype(self.app, prototype_id):
             return None
         instances = self.app["instances"]
         instance_lock = self.app["instance_lock"]
@@ -1076,21 +1070,21 @@ class LocalConductor:
                 )
                 instances[model_id] = instance
                 created = True
-        if created:
-            if wait_for_start:
-                try:
-                    await instance.start()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    await self._note_start_failed(model_id, instance, e)
-                    from station.api.instances import ModelStartError
-                    raise ModelStartError() from e
-            else:
-                task = asyncio.create_task(self._start_created_instance(model_id, instance))
-                tasks = self.app.setdefault("_instance_start_tasks", set())
-                tasks.add(task)
-                task.add_done_callback(tasks.discard)
+        started = bool(getattr(instance, "_started", False))
+        if wait_for_start and not started:
+            try:
+                await instance.start()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                await self._note_start_failed(model_id, instance, e)
+                from station.api.instances import ModelStartError
+                raise ModelStartError() from e
+        elif created and require_ready and not wait_for_start and not started:
+            task = asyncio.create_task(self._start_created_instance(model_id, instance))
+            tasks = self.app.setdefault("_instance_start_tasks", set())
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
         return instance
 
     async def _reply_local(self, *, acct_id, chat_id, text) -> bool:
@@ -1340,6 +1334,10 @@ class LocalConductor:
             dedupe_key = "%s:%s" % (model_id, request_id)
             if await self.db.is_duplicate_request(dedupe_key):
                 return True
+        inbound_text = body.get("text")
+        if not isinstance(inbound_text, str):
+            inbound_text = ""
+        command_inbound = is_slash_command(inbound_text)
         model = await self.db.get_model(model_id)
         if not model:
             try:
@@ -1392,7 +1390,7 @@ class LocalConductor:
             if remote_pid is not None:
                 remote_pid = ext_int(remote_pid, "prototype_id")
             from station.api.instances import PROTOTYPE_FAILED_REPLY, precheck_prototype
-            if remote_pid is None or not await precheck_prototype(self.app, remote_pid):
+            if remote_pid is None or (not command_inbound and not await precheck_prototype(self.app, remote_pid)):
                 return await self._settle_notice(
                     model_id=model_id,
                     request_id=request_id,
@@ -1415,7 +1413,13 @@ class LocalConductor:
             )
         from station.api.instances import ModelStartError
         try:
-            instance = await self._ensure_instance(model_id=model_id, prototype_id=prototype_id, settings=settings)
+            instance = await self._ensure_instance(
+                model_id=model_id,
+                prototype_id=prototype_id,
+                settings=settings,
+                wait_for_start=not command_inbound,
+                require_ready=not command_inbound,
+            )
         except ModelStartError:
             from station.api.instances import MODEL_START_FAILED_REPLY
             return await self._settle_notice(

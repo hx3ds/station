@@ -19,12 +19,14 @@
 #     --secret /path/to/station_secret.toml \
 #     --signin --app
 #
-# This file is optional. An omitted or empty file uses the defaults below.
+# This file is optional. When --config and STATION_CONFIG_FILE are omitted,
+# config/station.toml is used if it exists. A missing file uses the defaults below.
+# --config and STATION_CONFIG_FILE override that path and must exist.
 # Paths are relative to the process working directory.
 
 CONSUL_URL = "https://api.sokoyuku.com"
 SERVICE_ADDRESS_SUFFIX = "sokoyuku.com"
-STATION_SECRET_FILE = "station_secret.toml"
+STATION_SECRET_FILE = "config/station_secret.toml"
 DB_PATH = "db/station.db"
 DB_BACKEND = "sqlite"
 WIPE_ON_RESTART = false
@@ -33,6 +35,7 @@ STATION_APP = true
 
 TELEGRAM_API_URL = "https://api.telegram.org"
 TELEGRAM_WEBHOOK_MODE = true
+TELEGRAM_WEBHOOK_CHECK_SECONDS = 60
 DISCORD_API_URL = "https://discord.com/api/v9"
 WHATSAPP_CLOUD_API_URL = "https://graph.facebook.com"
 QQ_API_URL = "https://api.sgroup.qq.com"
@@ -40,15 +43,15 @@ QQ_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 
 # Optional. Read only when a hosted prototype is local. An omitted or empty
 # value takes the default.
-# PRIVATE_KEY_PATH: create db/local_conductor_key.pem beside DB_PATH.
+# PRIVATE_KEY_PATH: db/local_conductor_key.pem when omitted or empty.
 # PUBLIC_KEY_PATH: that private path plus .pub. Station writes the public token there.
 # ADDRESS: http://SERVER_HOST:SERVER_PORT. Set a public URL when Telegram or
 # another platform must call this station from outside this machine.
 # WHATSAPP_BRIDGE_DIR, WHATSAPP_SESSION_DIR, and NODE are environment variables,
 # not keys in this file. Bridge dir defaults to scripts/whatsapp-bridge, session
 # dir to whatsapp_sessions beside the database, and NODE to node on PATH.
-LOCAL_CONDUCTOR_PRIVATE_KEY_PATH = "local_conductor_key.pem"
-LOCAL_CONDUCTOR_PUBLIC_KEY_PATH = "local_conductor_key.pem.pub"
+LOCAL_CONDUCTOR_PRIVATE_KEY_PATH = "db/local_conductor_key.pem"
+LOCAL_CONDUCTOR_PUBLIC_KEY_PATH = "db/local_conductor_key.pem.pub"
 LOCAL_CONDUCTOR_ADDRESS = ""
 
 SERVER_HOST = "localhost"
@@ -74,21 +77,17 @@ STATION_OUTBOUND_RETRY_ATTEMPTS = 3
 STATION_OUTBOUND_RETRY_BASE_SECONDS = 0.5
 STATION_OUTBOUND_CIRCUIT_FAILURES = 5
 STATION_OUTBOUND_CIRCUIT_COOLDOWN_SECONDS = 1.0
-STATION_LOGIN_DEVICE_BURST_GROK = 5
 STATION_LOGIN_DEVICE_BURST_GPT = 5
 STATION_USER_AGENT = "station"
 
 STATION_LOGIN_START_WAIT_SECONDS = 10
 STATION_LOGIN_DEVICE_LIMIT_SECONDS = 5
 STATION_LOGIN_DEVICE_LIMIT_CAP_SECONDS = 60
-STATION_CODEX_INFLIGHT = 4
-STATION_CODEX_PAUSE_SECONDS = 30
 STATION_ACCOUNT_BACKOFF_CAP_SECONDS = 60
 STATION_CONNECT_TIMEOUT_SECONDS = 10
 STATION_IO_TIMEOUT_SECONDS = 60
 STATION_LONG_IO_TIMEOUT_SECONDS = 300
 STATION_TURN_TIMEOUT_SECONDS = 1800
-STATION_STREAM_IDLE_TIMEOUT_SECONDS = 120
 STATION_WS_READ_TIMEOUT_SECONDS = 90
 STATION_PROCESS_STOP_TIMEOUT_SECONDS = 5
 STATION_LOCK_TIMEOUT_SECONDS = 1800

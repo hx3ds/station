@@ -16,21 +16,18 @@ from station.prototypes.chat_history import (
     format_transcript,
     history_sender,
     list_message_chats,
-    list_unread_messages,
     load_messages,
     needs_compact,
     newest_unread_starter,
     new_message_id,
     persisted_attachment_records,
-    read_message_keys,
     remember_chat_route,
     save_messages,
     set_messages_read,
     split_for_compact,
-    take_unread_messages,
     with_attachment_notes,
 )
-from station.prototypes.cli_tools import CLI_TOOL_NAMES
+from station.prototypes.cli_tools import CLI_TOOL_NAMES, PrototypeCli
 from station.prototypes.eva.hermes_supervisor import HERMES_TOOL_NAMES, hermes_chat_context
 from station.prototypes.eva.session import (
     format_model_session,
@@ -60,7 +57,7 @@ from station.prototypes.eva.tools import (
 )
 from station.prototypes.transcript import TurnTranscript, turn_reply_to
 from station.prototypes.voice import PrototypeVoice
-from station.timeouts import process_stop_timeout_s, BoundedLock, DeadlineExceeded, wait
+from station.timeouts import process_stop_timeout_s, DeadlineExceeded, wait
 
 from . import auth_store
 from .client import (
@@ -75,7 +72,6 @@ from .client import (
     transcribe_audio,
 )
 
-BUSY_REPLY_TEXT = "I'm still processing your previous message. Please wait."
 _DELEGATE_QUEUE_MAX = 20
 _COMPACT_PASSES = 4
 _COMPACT_REQUEST = (
@@ -86,26 +82,21 @@ _COMPACT_REQUEST = (
 turn_read_state = contextvars.ContextVar("grok_turn_read", default=None)
 
 
-class TurnReadState:
-    def __init__(self):
-        self.read_before = set()
-        self.fetched = []
-        self.checked = []
-
-
 class GrokTurn(PrototypeVoice):
+    def _chat_tools(self, *, local, live=False):
+        return chat_tools(local=local, live=live)
+
+    def _turn_instructions(self, tools):
+        return turn_instructions(tools)
+
     def _queue_lock(self):
-        lock = getattr(self, "_message_queue_lock", None)
-        if lock is None:
-            lock = BoundedLock(where="grok message queue")
-            self._message_queue_lock = lock
-        return lock
+        return self.intake.queue_lock()
 
     def _turn_is_scheduled(self):
-        return bool(getattr(self, "_turn_scheduled", False))
+        return self.intake.scheduled
 
     def _turn_is_busy(self):
-        return self._turn_is_active() or self._turn_is_scheduled()
+        return self.intake.is_busy()
 
     def _media_from_fetched(self, fetched, chat_id, kind):
         for item in reversed(fetched or []):
@@ -124,34 +115,13 @@ class GrokTurn(PrototypeVoice):
         return None
 
     def _revert_turn_reads(self, state):
-        refs = list(state.fetched)
-        for item in state.checked:
-            if item["was_read_before"]:
-                continue
-            refs.append(item["ref"])
-        if not refs:
-            return
-        set_messages_read(self.storage_dir, refs, read=False)
+        self.intake.revert_reads(state)
 
     def _turn_is_active(self):
-        return bool(getattr(self, "_turn_active", False))
+        return self.intake.is_active()
 
     async def _claim_turn(self, *, fetch_n):
-        async with self._queue_lock():
-            if self._turn_is_active():
-                return None
-            self._turn_active = True
-            self._turn_scheduled = False
-            try:
-                state = TurnReadState()
-                state.read_before = read_message_keys(self.storage_dir)
-                fetched = take_unread_messages(self.storage_dir, fetch_n)
-                set_messages_read(self.storage_dir, fetched, read=True)
-                state.fetched = fetched
-                return state, fetched
-            except BaseException:
-                self._turn_active = False
-                raise
+        return await self.intake.claim(fetch_n=fetch_n)
 
     def _delegate_tasks(self):
         tasks = getattr(self, "_delegate_task_queue", None)
@@ -171,24 +141,10 @@ class GrokTurn(PrototypeVoice):
         tasks.append(item)
 
     def _next_starter(self, *, after_seq=None):
-        for row in list_unread_messages(self.storage_dir):
-            if not row.get("starts_turn"):
-                continue
-            if after_seq is not None and (row.get("seq") or 0) <= after_seq:
-                continue
-            return row
-        return None
+        return self.intake.next_starter(after_seq=after_seq)
 
     async def _kick_queued_turn(self, *, after_seq=None):
-        async with self._queue_lock():
-            if self._turn_is_busy():
-                return
-            item = self._next_starter(after_seq=after_seq)
-            if item is None:
-                return
-            item = dict(item)
-            self._turn_scheduled = True
-        asyncio.create_task(self._run_queued_turn(item), name="grok-queued-turn")
+        await self.intake.kick(after_seq=after_seq)
 
     async def _kick_delegate_turn(self, *, after_seq=None):
         async with self._queue_lock():
@@ -198,22 +154,22 @@ class GrokTurn(PrototypeVoice):
                 return
             if self._next_starter(after_seq=after_seq) is not None:
                 return
-            self._turn_scheduled = True
+            self.intake.scheduled = True
         asyncio.create_task(self._run_delegate_turn(), name="grok-delegate-turn")
 
     async def _run_delegate_turn(self):
         async with self._queue_lock():
             if self._turn_is_active():
-                self._turn_scheduled = False
+                self.intake.scheduled = False
                 return
             if newest_unread_starter(self.storage_dir) is not None:
-                self._turn_scheduled = False
+                self.intake.scheduled = False
                 handoff = True
             else:
                 handoff = False
                 tasks = self._delegate_tasks()
                 if not tasks:
-                    self._turn_scheduled = False
+                    self.intake.scheduled = False
                     return
                 item = tasks.popleft()
         if handoff:
@@ -224,7 +180,7 @@ class GrokTurn(PrototypeVoice):
         except Exception:
             logger.exception("grok delegate turn failed chat_id=%s", item.get("chat_id") or "")
             async with self._queue_lock():
-                self._turn_scheduled = False
+                self.intake.scheduled = False
                 tasks = self._delegate_tasks()
                 tasks.appendleft(item)
             return
@@ -247,39 +203,44 @@ class GrokTurn(PrototypeVoice):
             return
         if started is False:
             async with self._queue_lock():
-                self._turn_scheduled = False
+                self.intake.scheduled = False
                 tasks = self._delegate_tasks()
                 tasks.appendleft(item)
                 while len(tasks) > _DELEGATE_QUEUE_MAX:
                     tasks.pop()
             await self._kick_delegate_turn()
 
-    async def _run_queued_turn(self, item):
+    async def _run_queued_unread_turn(self, item):
         try:
             settings = self._build_settings()
         except Exception:
             logger.exception("grok queued turn failed chat_id=%s", item.get("chat_id") or "")
             async with self._queue_lock():
-                self._turn_scheduled = False
+                self.intake.scheduled = False
             return
-        started = await self._run_chat_turn(
-            chat_id=item["chat_id"],
-            acct_id=item["acct_id"],
-            settings=settings,
-            text="",
-            photo_attachment=None,
-            voice_attachment=None,
-            platform=item.get("platform") or "",
-            chat_type=item.get("chat_type") or "",
-            user_id=item.get("user_id") or "",
-            sender=item.get("sender"),
-            user_recorded=True,
-            from_queue=True,
-            quiet_if_busy=True,
-        )
+        started = False
+        self._note_turn_started()
+        try:
+            started = await self._run_chat_turn(
+                chat_id=item["chat_id"],
+                acct_id=item["acct_id"],
+                settings=settings,
+                text="",
+                photo_attachment=None,
+                voice_attachment=None,
+                platform=item.get("platform") or "",
+                chat_type=item.get("chat_type") or "",
+                user_id=item.get("user_id") or "",
+                sender=item.get("sender"),
+                user_recorded=True,
+                from_queue=True,
+                quiet_if_busy=True,
+            )
+        finally:
+            self._end_turn_clock(started)
         if started is False:
             async with self._queue_lock():
-                self._turn_scheduled = False
+                self.intake.scheduled = False
             await self._kick_queued_turn()
 
     async def _delegate_task(self, arguments):
@@ -306,31 +267,22 @@ class GrokTurn(PrototypeVoice):
             asyncio.create_task(self._run_delegate_turn(), name="grok-delegate-turn")
         return json.dumps({"ok": True})
 
-    async def _realtime_tool(self, name, arguments, state):
+    async def _realtime_tool(self, name, arguments):
         if name not in LIVE_FUNCTION_NAMES:
             return json.dumps({"ok": False, "error": "unknown tool"})
         if name == "delegate_task":
             return await self._delegate_task(arguments)
-        token = turn_read_state.set(state) if state is not None else None
-        try:
-            result = await self._run_grok_tool(name, arguments)
-            if type(result) is dict:
-                result = dict(result)
-                view = result.pop("_view", None)
-                output = json.dumps(result)
-                if view:
-                    return {"output": output, "view": view}
-                return output
-            if type(result) is str:
-                return result
-            return json.dumps(result)
-        finally:
-            if token is not None:
-                turn_read_state.reset(token)
-
-    async def _fail_realtime_turn(self, state):
-        async with self._queue_lock():
-            self._revert_turn_reads(state)
+        result = await self._run_grok_tool(name, arguments)
+        if type(result) is dict:
+            result = dict(result)
+            view = result.pop("_view", None)
+            output = json.dumps(result)
+            if view:
+                return {"output": output, "view": view}
+            return output
+        if type(result) is str:
+            return result
+        return json.dumps(result)
 
     def _turn_text(
         self,
@@ -425,7 +377,7 @@ class GrokTurn(PrototypeVoice):
         return keys
 
     async def _release_turn(self, *, after_seq=None):
-        self._turn_active = False
+        self.intake.release()
         if getattr(self, "_hermes_ready", False):
             for acct_id, chat_id in self._pending_hermes_keys():
                 await self._flush_hermes_wakes(acct_id, chat_id)
@@ -831,17 +783,6 @@ class GrokTurn(PrototypeVoice):
         except Exception:
             logger.exception("grok compact failed")
 
-    async def _busy_reply(self, *, chat_id, acct_id, platform, chat_type, quiet_if_busy):
-        if quiet_if_busy:
-            return False
-        await self.send_outbound(
-            text=BUSY_REPLY_TEXT,
-            chat_id=chat_id,
-            acct_id=acct_id,
-            platform=platform,
-            chat_type=chat_type)
-        return None
-
     def _delegate_turn_text(self, task, *, live, deliver_chat):
         shared = (
             "The live voice session delegated this task. "
@@ -879,7 +820,7 @@ class GrokTurn(PrototypeVoice):
                 await wait(task, process_stop_timeout_s(), "grok turn stop")
             except (asyncio.CancelledError, DeadlineExceeded):
                 logger.info("grok turn stopped model_id=%s", self.model_id)
-        self._turn_active = False
+        self.intake.release()
         calls = list(getattr(self, "_realtime_by_call", {}))
         for call_key in calls:
             try:
@@ -911,7 +852,7 @@ class GrokTurn(PrototypeVoice):
         interrupt = getattr(self, "_interrupt_hermes_chat", None)
         if interrupt is not None:
             await interrupt(chat_id=chat_id, acct_id=acct_id)
-        await super()._stop_chat(chat_id=chat_id, acct_id=acct_id)
+        await PrototypeCli._stop_chat(self, chat_id=chat_id, acct_id=acct_id)
 
     async def _run_chat_turn(self, *, chat_id, acct_id, settings, text, photo_attachment, voice_attachment, reply_to=None, platform="", chat_type="", user_id="", sender=None, user_recorded=False, attachment_records=None, quiet_if_busy=False, from_queue=False, to_live=False):
         task = asyncio.create_task(
@@ -948,6 +889,7 @@ class GrokTurn(PrototypeVoice):
                 return False
             return
         state, fetched = claimed
+        self._turn_clock_held = True
         if photo_attachment is None:
             photo_attachment = self._media_from_fetched(fetched, chat_id, "image")
         if voice_attachment is None:
@@ -969,7 +911,7 @@ class GrokTurn(PrototypeVoice):
             access_token = await self._resolve_access_token(acct_id=acct_id, settings=settings)
             if access_token:
                 await self._compact_oversized_chats(settings=settings, access_token=access_token)
-            notice = format_unread_notice(self.storage_dir)
+            notice = format_unread_notice(self.storage_dir, acct_id=acct_id, chat_id=chat_id)
             if (
                 from_queue
                 and not fetched
@@ -1047,9 +989,13 @@ class GrokTurn(PrototypeVoice):
                     from_queue=from_queue,
                 )
                 if not model_text:
-                    if not format_unread_notice(self.storage_dir):
+                    notice = format_unread_notice(self.storage_dir, acct_id=acct_id, chat_id=chat_id)
+                    if not notice:
                         return
-                    model_text = "Unread messages remain in chat history."
+                    if notice.startswith("Unread messages remain in the chat that started this turn"):
+                        model_text = "Unread messages remain in the chat that started this turn. Read them."
+                    else:
+                        model_text = "Unread messages remain in chat history."
                 if not user_recorded and source_text:
                     async with self._queue_lock():
                         self._append_user_turn(
@@ -1061,7 +1007,7 @@ class GrokTurn(PrototypeVoice):
                             platform=platform,
                             chat_type=chat_type,
                         )
-                turn_tools = chat_tools(local=self.is_local, live=live)
+                turn_tools = self._chat_tools(local=self.is_local, live=live)
                 if function_tool_names(turn_tools) & SKILL_TOOL_NAMES:
                     index = skill_index_text()
                     if index:
@@ -1104,13 +1050,14 @@ class GrokTurn(PrototypeVoice):
                     elif kind == "tool_result":
                         await transcript.tool_result(item.get("name") or "", item.get("detail"), call_id=call_id)
 
-                instructions = turn_instructions(turn_tools)
+                instructions = self._turn_instructions(turn_tools)
+                fingerprint_instructions = instructions
                 if settings.system_prompt:
-                    instructions = "%s\n\n%s" % (instructions, settings.system_prompt)
+                    fingerprint_instructions = "%s\n\n%s" % (instructions, settings.system_prompt)
                 server_tools = GPT_RESPONSE_TOOLS if settings.provider == "gpt" else RESPONSE_SERVER_TOOLS
                 fingerprint = session_fingerprint(
                     settings,
-                    instructions,
+                    fingerprint_instructions,
                     response_tools(turn_tools, server_tools=server_tools),
                 )
                 model_session = load_model_session(self.storage_dir)
@@ -1135,6 +1082,7 @@ class GrokTurn(PrototypeVoice):
                         prior_items=model_session["items"],
                         prior_response_id=prior_response_id,
                         capture=capture,
+                        instructions=instructions,
                     )
                 await transcript.flush_thinking()
                 if self._grok_reply_ok(reply_text) or generated:
@@ -1362,8 +1310,12 @@ class GrokTurn(PrototypeVoice):
         return json.dumps(result)
 
     async def _fresh_unread_notice(self):
+        key = getattr(self, "_turn_chat_key", None)
+        acct_id, chat_id = ("", "")
+        if type(key) is tuple and len(key) == 2:
+            acct_id, chat_id = key[0] or "", key[1] or ""
         async with self._queue_lock():
-            return format_unread_notice(self.storage_dir)
+            return format_unread_notice(self.storage_dir, acct_id=acct_id, chat_id=chat_id)
 
     def _append_user_turn(self, *, acct_id, chat_id, user_text, sender=None, attachments=None, platform="", chat_type="", unread=False, starts_turn=False):
         stored_text = with_attachment_notes(user_text, attachments)

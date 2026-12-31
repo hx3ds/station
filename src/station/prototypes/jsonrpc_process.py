@@ -3,7 +3,7 @@ import json
 
 from station import logger
 from station.prototypes.gateway_process import close_subprocess
-from station.timeouts import drain_timeout_s, turn_timeout_s, BoundedLock, read_line, read_some, wait
+from station.timeouts import drain_timeout_s, turn_timeout_s, BoundedLock, wait
 
 class JsonLineRpcProcess:
     def __init__(self, *, request_id_prefix, stop_error):
@@ -16,8 +16,12 @@ class JsonLineRpcProcess:
         self._request_id_prefix = request_id_prefix
         self._stop_error = stop_error
         self._line_buf = b""
+        self._closing = False
 
     async def close(self):
+        if self._closing:
+            return
+        self._closing = True
         proc = self.proc
         self.proc = None
         tasks = [self._stdout_task, self._stderr_task]
@@ -74,7 +78,10 @@ class JsonLineRpcProcess:
         proc = self.proc
         if buffered:
             while True:
-                chunk = await read_some(proc.stdout, 65536, "%s stdout" % self._request_id_prefix)
+                # Idle gateways write nothing for longer than a turn. A read
+                # deadline here ends the reader while the process stays up, so
+                # the next reply is written to a pipe nobody reads.
+                chunk = await proc.stdout.read(65536)
                 if not chunk:
                     break
                 self._line_buf += chunk
@@ -91,7 +98,7 @@ class JsonLineRpcProcess:
                     await on_line(raw_line.decode("utf-8", "replace"))
         else:
             while True:
-                line = await read_line(proc.stdout, "%s stdout" % self._request_id_prefix)
+                line = await proc.stdout.readline()
                 if not line:
                     break
                 raw = line.decode("utf-8", "replace").strip()
@@ -101,7 +108,7 @@ class JsonLineRpcProcess:
     async def _read_stderr_lines(self, *, label):
         proc = self.proc
         while True:
-            line = await read_line(proc.stderr, "%s stderr" % self._request_id_prefix)
+            line = await proc.stderr.readline()
             if not line:
                 break
             text = line.decode("utf-8", "replace").rstrip()
@@ -123,7 +130,8 @@ class JsonLineRpcProcess:
 
         try:
             await self._read_stdout_lines(on_line=on_line, buffered=buffered)
-        except Exception:
+        except Exception as exc:
+            logger.error("%s stdout reader stopped error=%s", label, exc)
             self._fail_pending("%s stdout failed" % label)
             raise
         if on_close is not None:

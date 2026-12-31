@@ -2,16 +2,28 @@ from dataclasses import replace
 
 from station.errors import ExternalError
 from station.prototypes.attachments import find_audio_attachment, find_image_attachment
+from station.prototypes.dependencies import require_ffmpeg_for_voice, require_hermes_runtime
 from station.prototypes.copyfmt import copy_span, copy_value
 from station.prototypes.boundary import validate_inbound_message_fields
 from station.prototypes.chat_history import history_sender, note_chat_opened, persisted_attachment_records
-from station.prototypes.effort import effort_saved_text, effort_status_text, effort_usage, match_effort
+from station.prototypes.eva.session import clear_model_session
+from station.prototypes.effort import PrototypeEffort
+from station.prototypes.commands import PrototypeCommands
+from station.prototypes.device_auth import PrototypeDeviceAuth
 from station.prototypes.model_config import PrototypeModelConfig, load_overlay, overlay_drop, overlay_get, save_overlay
 from station.prototypes.prototype import Prototype
+from station.prototypes.webrtc import PrototypeWebRTC
+from station.prototypes.discord_voice import PrototypeDiscordVoice
+from station.prototypes.unread_turn import UnreadTurn
 from station.timeouts import BoundedLock
 
 from . import auth_store
-from station.prototypes.eva.provider_limit import bind_provider_account, reset_provider_account
+from station.prototypes.eva.provider_limit import (
+    bind_codex_limits,
+    bind_provider_account,
+    reset_codex_limits,
+    reset_provider_account,
+)
 
 from .auth_flow import GrokAuthFlow, key_provider, login_provider
 from .config import GrokLaunchSettings
@@ -67,9 +79,10 @@ GROK_CHAT_MODELS = (
 )
 
 
-class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, GrokVoiceBridge, GrokTurn, Prototype):
+class EvaPrototype(GrokHermesSupervisor, PrototypeEffort, PrototypeModelConfig, GrokAuthFlow, GrokVoiceBridge, PrototypeWebRTC, PrototypeDiscordVoice, GrokTurn, Prototype):
     def __init__(self, app, prototype_id, model_id, model_settings=None, *, config_file=None, secret_file=None):
-        super().__init__(
+        Prototype.__init__(
+            self,
             app,
             prototype_id,
             model_id,
@@ -77,8 +90,7 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
             config_file=config_file,
             secret_file=secret_file,
         )
-        self._turn_active = False
-        self._turn_scheduled = False
+        self.intake = UnreadTurn(self, lock_where="grok message queue", task_name="grok-queued-turn")
         self._init_device_auth()
         self._realtime_by_call = {}
         self._realtime_by_chat = {}
@@ -93,17 +105,38 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
             overlay=load_overlay(self.storage_dir),
         )
 
+    async def _check_dependencies(self):
+        settings = self._build_settings()
+        require_ffmpeg_for_voice(settings.voice_reply_mode)
+        require_hermes_runtime(self._worker_settings())
+
+    def _login_device_burst(self, key):
+        if key == "grok":
+            return self._build_settings().login_device_burst_grok
+        return PrototypeDeviceAuth._login_device_burst(self, key)
+
+    def _bind_provider_scope(self, acct_id, model_settings):
+        settings = self._build_settings(model_settings)
+        inflight = getattr(settings, "codex_inflight", 4)
+        pause_seconds = getattr(settings, "codex_pause_seconds", 30)
+        return (
+            bind_provider_account(acct_id),
+            bind_codex_limits(inflight, pause_seconds),
+        )
+
+    def _reset_provider_scope(self, tokens):
+        acct_token, limit_token = tokens
+        reset_codex_limits(limit_token)
+        reset_provider_account(acct_token)
+
     def _config_api_key_path(self):
         return "model.api_key"
-
-    def _config_base_url_path(self):
-        return "model.base_url"
 
     def _config_accepts_key_message(self, settings):
         return not settings.api_key
 
     def _config_saved_reply(self, label, *, secret=False):
-        text = super()._config_saved_reply(label, secret=secret)
+        text = PrototypeModelConfig._config_saved_reply(self, label, secret=secret)
         if label == "API key":
             return text + "\nSign-in was cleared. %s or %s replaces this key." % (
                 copy_span("/login grok"),
@@ -180,7 +213,7 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
 
     async def _consume_or_request_secret(self, ctx):
         try:
-            return await super()._consume_or_request_secret(ctx)
+            return await PrototypeModelConfig._consume_or_request_secret(self, ctx)
         except ExternalError as exc:
             await self.send_outbound(
                 text=str(exc),
@@ -196,11 +229,26 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
         provider = ""
         if path == self._config_api_key_path() and str(value or "").strip():
             provider = key_provider(value)
-        await super()._put_overlay_value(path, value)
+        await PrototypeModelConfig._put_overlay_value(self, path, value)
         if provider:
             auth_store.delete_all_credentials(self.storage_dir)
             await self._cancel_device_auth()
             self._align_model(provider, oauth=False)
+
+    async def _after_overlay_change(self, previous=None):
+        self._settings = None
+        self._init_hermes_supervisor()
+        async with self._hermes_lock:
+            if self._gateway_running():
+                await self._stop_hermes_process()
+                await self._start_hermes_gateway()
+
+    async def _restart_runtime(self):
+        self._init_hermes_supervisor()
+        await self._ensure_dependencies()
+        async with self._hermes_lock:
+            await self._stop_hermes_process()
+            await self._start_hermes_gateway()
 
     async def _handle_model_config_command(
         self,
@@ -217,7 +265,8 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
         if cmd == "/key":
             value = (args or "").strip()
             if not value:
-                return await super()._handle_model_config_command(
+                return await PrototypeModelConfig._handle_model_config_command(
+                    self,
                     cmd=cmd,
                     args=args,
                     chat_id=chat_id,
@@ -251,7 +300,8 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
             )
             return True
         if cmd != "/model":
-            return await super()._handle_model_config_command(
+            return await PrototypeModelConfig._handle_model_config_command(
+                self,
                 cmd=cmd,
                 args=args,
                 chat_id=chat_id,
@@ -285,7 +335,8 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
 
     async def _handle_auth_command(self, *, cmd, args="", chat_id, acct_id, reply_to=None, platform="", chat_type=""):
         if cmd == "/logout":
-            await super()._handle_auth_command(
+            await GrokAuthFlow._handle_auth_command(
+                self,
                 cmd=cmd,
                 chat_id=chat_id,
                 acct_id=acct_id,
@@ -354,9 +405,10 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
 
     async def _handle_command_impl(self, data, model_id, model_settings, chat_id=None, acct_id=None, request_id=None):
         self._note_arrived_chat(data, chat_id, acct_id)
-        token = bind_provider_account(acct_id)
+        tokens = self._bind_provider_scope(acct_id, model_settings)
         try:
-            return await super()._handle_command_impl(
+            return await Prototype._handle_command_impl(
+                self,
                 data,
                 model_id,
                 model_settings,
@@ -365,13 +417,14 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
                 request_id=request_id,
             )
         finally:
-            reset_provider_account(token)
+            self._reset_provider_scope(tokens)
 
     async def _handle_message_impl(self, data, model_id, model_settings, chat_id=None, acct_id=None, request_id=None):
         self._note_arrived_chat(data, chat_id, acct_id)
-        token = bind_provider_account(acct_id)
+        tokens = self._bind_provider_scope(acct_id, model_settings)
         try:
-            return await super()._handle_message_impl(
+            return await Prototype._handle_message_impl(
+                self,
                 data,
                 model_id,
                 model_settings,
@@ -380,29 +433,25 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
                 request_id=request_id,
             )
         finally:
-            reset_provider_account(token)
+            self._reset_provider_scope(tokens)
 
-    def _effort_supported(self):
-        return True
+    async def _restart_chat(self, *, chat_id, acct_id):
+        await Prototype._restart_chat(self, chat_id=chat_id, acct_id=acct_id)
+        clear_model_session(self.storage_dir)
 
     def _grok_effort_current(self):
         return self._build_settings().reasoning_effort or "high"
 
+    def _effort_current(self):
+        return self._grok_effort_current()
+
+    async def _effort_options(self):
+        return GROK_EFFORTS
+
     def _settings_extra_lines(self):
-        lines = list(super()._settings_extra_lines())
+        lines = list(PrototypeCommands._settings_extra_lines(self))
         lines.append("Thinking effort: %s" % copy_value(self._grok_effort_current()))
         return lines
-
-    async def _effort_status(self, *, chat_id, acct_id):
-        return effort_status_text(self._grok_effort_current(), GROK_EFFORTS)
-
-    async def _effort_apply(self, level, *, chat_id, acct_id):
-        chosen = match_effort(level, GROK_EFFORTS)
-        if not chosen:
-            raise ExternalError(effort_usage(GROK_EFFORTS))
-        level = chosen
-        self._remember_overlay("model.reasoning_effort", level)
-        return effort_saved_text(level)
 
     def _kind_help_commands(self):
         return [
@@ -475,7 +524,7 @@ class EvaPrototype(GrokHermesSupervisor, PrototypeModelConfig, GrokAuthFlow, Gro
     async def _handle_inbound_setup(self, ctx):
         if not group_starts_turn(ctx):
             return False
-        return await super()._handle_inbound_setup(ctx)
+        return await Prototype._handle_inbound_setup(self, ctx)
 
     async def _handle_inbound_context(self, ctx):
         photo_attachment = find_image_attachment(ctx.attachments)

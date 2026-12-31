@@ -1,3 +1,5 @@
+import os
+
 from station.conductor.platforms.guidance import filter_oversized_attachments
 from station.prototypes.attachments import ATTACHMENT_TYPE_METHOD_FIELD
 
@@ -164,6 +166,11 @@ def _media_step(platform, att, kind, caption, reply_to):
         params["caption"] = caption or ""
     elif kind != "sticker" and caption:
         params["caption"] = caption
+    name = (att.get("file_name") or att.get("filename") or "").strip()
+    if not name:
+        name = os.path.basename((att.get("local_path") or "").strip())
+    if name:
+        params["file_name"] = name
     if reply_to:
         params["reply_to"] = reply_to
     remote = (att.get("remote_id") or "").strip()

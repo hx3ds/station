@@ -1,5 +1,6 @@
 from station import logger
 from station.prototypes.boundary import validate_inbound_message_fields
+from station.prototypes.prototype import Prototype
 
 class PrototypeEcho:
     async def echo_inbound(self, data, echo_file=False, chat_id=None, acct_id=None, request_id=None):
@@ -42,3 +43,6 @@ class PrototypeEcho:
             chat_type=fields["chat_type"],
             keyboard=keyboard,
         )
+
+class EchoPrototype(PrototypeEcho, Prototype):
+    pass

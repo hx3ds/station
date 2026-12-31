@@ -2,14 +2,11 @@ class _Values:
     login_start_wait_seconds = 10
     login_device_limit_seconds = 5
     login_device_limit_cap_seconds = 60
-    codex_inflight = 4
-    codex_pause_seconds = 30
     account_backoff_cap_seconds = 60
     connect_timeout_seconds = 10
     io_timeout_seconds = 60
     long_io_timeout_seconds = 300
     turn_timeout_seconds = 1800
-    stream_idle_timeout_seconds = 120
     ws_read_timeout_seconds = 90
     process_stop_timeout_seconds = 5
     lock_timeout_seconds = 1800
@@ -38,14 +35,11 @@ RUNTIME_ATTRS = (
     "login_start_wait_seconds",
     "login_device_limit_seconds",
     "login_device_limit_cap_seconds",
-    "codex_inflight",
-    "codex_pause_seconds",
     "account_backoff_cap_seconds",
     "connect_timeout_seconds",
     "io_timeout_seconds",
     "long_io_timeout_seconds",
     "turn_timeout_seconds",
-    "stream_idle_timeout_seconds",
     "ws_read_timeout_seconds",
     "process_stop_timeout_seconds",
     "lock_timeout_seconds",
@@ -74,7 +68,6 @@ LIVE_SERVER_ATTRS = (
     "outbound_retry_base_seconds",
     "outbound_circuit_failures",
     "outbound_circuit_cooldown_seconds",
-    "login_device_burst_grok",
     "login_device_burst_gpt",
 ) + RUNTIME_ATTRS
 

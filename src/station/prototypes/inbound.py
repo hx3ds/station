@@ -310,7 +310,11 @@ class PrototypeInbound:
                     if job_id:
                         self._inflight_job_ids.add(job_id)
                         inflight.append(job_id)
-                await self._handle_inbound_batch(batch)
+                self._note_turn_started()
+                try:
+                    await self._handle_inbound_batch(batch)
+                finally:
+                    self._note_turn_finished()
                 for job in batch:
                     job_id = job.get("job_id")
                     if job_id == "":
@@ -377,15 +381,35 @@ class PrototypeInbound:
     async def handle_command(self, data, model_id, model_settings, chat_id=None, acct_id=None, request_id=None):
         data = validate_inbound_data(data, label="command data")
         model_settings = ext_dict("model_settings", model_settings if model_settings is not None else {})
-        # Station commands always prevail: never wait behind model turns or the inbound queue.
-        await self._handle_command_impl(
-            data,
-            model_id,
-            model_settings,
-            chat_id=chat_id,
-            acct_id=acct_id,
-            request_id=request_id,
-        )
+        # Station commands always prevail: never wait behind model turns, start, or the inbound queue.
+        try:
+            await self._handle_command_impl(
+                data,
+                model_id,
+                model_settings,
+                chat_id=chat_id,
+                acct_id=acct_id,
+                request_id=request_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log_caught(logger, e, where="handle_command model_id=%s" % self.model_id)
+            if chat_id and acct_id:
+                try:
+                    await self.send_outbound(
+                        text="Command failed: %s" % e,
+                        chat_id=chat_id,
+                        acct_id=acct_id,
+                        platform=(data.get("platform") or ""),
+                        chat_type=(data.get("chat_type") or ""),
+                    )
+                except Exception as notify_error:
+                    logger.error(
+                        "command failure notice failed model_id=%s error=%s",
+                        self.model_id,
+                        notify_error,
+                    )
         return True
 
 
@@ -395,6 +419,7 @@ class PrototypeInbound:
                 return None
             task = self._start_task
             if task is None or task.done():
+                await self._ensure_dependencies()
                 task = asyncio.create_task(
                     self._start_body(),
                     name=f"prototype-start-{self.model_id}",
@@ -432,6 +457,22 @@ class PrototypeInbound:
         await self._recover_inbound_pending()
         await self._restore_availability()
         return None
+
+    async def _ensure_inbound_alive(self):
+        if not self._started:
+            await self.start()
+            return
+        workers = [task for task in (self._inbound_workers or []) if task is not None]
+        if workers and any(not task.done() for task in workers):
+            return
+        if self._sched_wakeup is None:
+            self._sched_wakeup = asyncio.Event()
+        self._inbound_workers = [
+            asyncio.create_task(self._inbound_worker(), name=f"inbound-{self.model_id}-{i}")
+            for i in range(self._worker_count)
+        ]
+        logger.error("inbound workers restarted model_id=%s", self.model_id)
+        await self._recover_inbound_pending()
 
     async def stop(self):
         await self._quiesce()

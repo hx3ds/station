@@ -21,8 +21,61 @@ def should_send_voice_reply(*, reply_mode, incoming_had_audio):
         return False
     return bool(incoming_had_audio)
 
+def _is_executable(path):
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _ffmpeg_in_dir(directory):
+    for rel in ("ffmpeg", os.path.join("bin", "ffmpeg")):
+        path = os.path.join(directory, rel)
+        if _is_executable(path):
+            return path
+    return ""
+
+
+def _hermes_tool_roots():
+    roots = []
+    runtime = (os.environ.get("HERMES_RUNTIME_DIR") or "").strip()
+    if runtime:
+        roots.append(os.path.expanduser(runtime))
+    roots.append(os.path.expanduser("~/.hermes/tools"))
+    seen = set()
+    out = []
+    for root in roots:
+        if root and root not in seen:
+            seen.add(root)
+            out.append(root)
+    return out
+
+
 def ffmpeg_path():
-    return shutil.which("ffmpeg") or ""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    candidates = []
+    for root in _hermes_tool_roots():
+        if _is_executable(os.path.join(root, "ffmpeg")):
+            candidates.append(os.path.join(root, "ffmpeg"))
+        if not os.path.isdir(root):
+            continue
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for name in names:
+            if name != "ffmpeg" and not name.startswith("ffmpeg-"):
+                continue
+            path = os.path.join(root, name)
+            if os.path.isdir(path):
+                hit = _ffmpeg_in_dir(path)
+                if hit:
+                    candidates.append(hit)
+    if candidates:
+        return candidates[-1]
+    for path in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+        if _is_executable(path):
+            return path
+    return ""
 
 
 def audio_file_suffix(content_type):

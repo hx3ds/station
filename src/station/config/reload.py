@@ -7,7 +7,6 @@ from typing import Any
 from station.access import set_service_env, set_service_suffix
 from station.api.http import log_caught
 from station.config.config import Config
-from station.errors import ExternalError
 from station.runtime import LIVE_SERVER_ATTRS, apply_runtime
 from station import logger
 
@@ -28,6 +27,11 @@ def _sighup_diffs(current: Config, loaded: Config) -> list[str]:
         applied,
         "telegram_webhook_secret",
         current.telegram_webhook_secret != loaded.telegram_webhook_secret,
+    )
+    _mark(
+        applied,
+        "telegram_webhook_check_seconds",
+        current.telegram_webhook_check_seconds != loaded.telegram_webhook_check_seconds,
     )
     _mark(applied, "discord_api_url", current.discord_api_url != loaded.discord_api_url)
     _mark(

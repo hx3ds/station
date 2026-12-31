@@ -1,8 +1,9 @@
-import asyncio
-
 from station.timeouts import BoundedLock
 
 from station import logger
+from station.prototypes.cli_tools import PrototypeCli
+from station.prototypes.inbound import PrototypeInbound
+from station.prototypes.prototype import Prototype
 
 class PrototypeGateway:
     def _init_gateway_lifecycle(self):
@@ -12,27 +13,32 @@ class PrototypeGateway:
         self._gateway_pid = None
 
     async def start(self):
-        await super().start()
+        await PrototypeInbound.start(self)
 
     async def _start_body(self):
         await self._ensure_gateway()
-        await super()._start_body()
+        await PrototypeInbound._start_body(self)
 
     async def stop(self):
         await self._quiesce()
         await self._teardown_gateway()
-        await super().stop()
+        await PrototypeCli.stop(self)
 
     async def reload(self, model_settings=None):
-        await super().reload(model_settings=model_settings)
+        await Prototype.reload(self, model_settings=model_settings)
         await self._quiesce()
         await self._teardown_gateway()
         await self._ensure_gateway()
         await self._restore_availability()
 
     async def _restart_gateway(self):
+        self._settings = None
+        await self._ensure_dependencies()
         await self._teardown_gateway()
         await self._ensure_gateway()
+
+    async def _restart_runtime(self):
+        await self._restart_gateway()
 
     async def _teardown_gateway(self):
         await self._before_teardown_gateway()
@@ -47,10 +53,44 @@ class PrototypeGateway:
             await gateway.close()
         logger.info("%s gateway stopped model_id=%s", self._gateway_label(), self.model_id)
 
+    def _gateway_process_alive(self, gateway):
+        proc = getattr(gateway, "proc", None)
+        if proc is None or proc.returncode is not None:
+            return False
+        stdout = getattr(gateway, "_stdout_task", None)
+        if stdout is not None and stdout.done():
+            logger.error("%s gateway stdout reader stopped model_id=%s", self._gateway_label(), self.model_id)
+            return False
+        return True
+
+    def _model_process_down(self):
+        gateway = getattr(self, "_gateway", None)
+        if gateway is None:
+            return True
+        return not self._gateway_process_alive(gateway)
+
+    async def _retire_gateway(self, gateway):
+        if gateway is None:
+            return
+        async with self._gateway_lock:
+            if self._gateway is gateway:
+                self._gateway = None
+                self._settings = None
+                self._clear_gateway_state()
+                self._unregister_gateway_process(gateway)
+        await gateway.close()
+
     async def _ensure_gateway(self):
         async with self._gateway_lock:
-            if self._gateway is not None:
-                return self._gateway
+            current = self._gateway
+            if current is not None and self._gateway_process_alive(current):
+                return current
+            if current is not None:
+                self._gateway = None
+                self._settings = None
+                self._clear_gateway_state()
+                self._unregister_gateway_process(current)
+                await current.close()
             gateway = await self._start_gateway_locked()
             self._gateway = gateway
             self._register_gateway_process(gateway)

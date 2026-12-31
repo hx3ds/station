@@ -21,10 +21,6 @@ def turn_timeout_s():
     return values.turn_timeout_seconds
 
 
-def stream_idle_timeout_s():
-    return values.stream_idle_timeout_seconds
-
-
 def ws_read_timeout_s():
     return values.ws_read_timeout_seconds
 
@@ -81,7 +77,11 @@ class DeadlineExceeded(TimeoutError):
 async def wait(awaitable, timeout, where):
     try:
         return await asyncio.wait_for(awaitable, timeout=timeout)
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
+        # DeadlineExceeded is a TimeoutError. An awaitable that already failed
+        # with one must not be reported as this wait's own deadline.
+        if type(exc) is not TimeoutError:
+            raise
         raise DeadlineExceeded("%s timed out after %ss" % (where, timeout)) from exc
 
 
@@ -89,12 +89,6 @@ async def read_line(stream, where, timeout=None):
     if timeout is None:
         timeout = turn_timeout_s()
     return await wait(stream.readline(), timeout, where)
-
-
-async def read_some(stream, n, where, timeout=None):
-    if timeout is None:
-        timeout = turn_timeout_s()
-    return await wait(stream.read(n), timeout, where)
 
 
 class BoundedLock:

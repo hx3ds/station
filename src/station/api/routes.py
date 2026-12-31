@@ -3,7 +3,6 @@ from .reception import handle_reception, handle_event
 from .webrtc import handle_webrtc_offer
 from .token import handle_admin_update_prototype_token, handle_admin_add_prototype
 from .reload import handle_admin_reload_config
-from .memory_admin import handle_admin_memory
 from .voice_inject import handle_admin_inject_voice_pcm
 from .admin_console import (
     handle_admin_overview,
@@ -64,5 +63,4 @@ class Routes:
         app.router.add_post("/admin/model/resume/{model_id}", handle_admin_resume_model)
         app.router.add_post("/admin/model/rewind/{model_id}", handle_admin_rewind_model)
         app.router.add_post("/admin/model/remove/{model_id}", handle_admin_remove_model)
-        app.router.add_post("/admin/memory/{model_id}", handle_admin_memory)
         app.router.add_post("/admin/inject_voice_pcm", handle_admin_inject_voice_pcm)

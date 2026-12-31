@@ -22,10 +22,6 @@ class AsyncDatabase(abc.ABC):
         raise NotImplementedError
 
     @abc.abstractmethod
-    async def get_or_fetch_model(self, model_id: str, session, consul_url: str, token: str) -> dict | None:
-        raise NotImplementedError
-
-    @abc.abstractmethod
     async def put_prototype(self, data: dict) -> None:
         raise NotImplementedError
 

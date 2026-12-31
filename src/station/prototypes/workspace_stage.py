@@ -46,6 +46,25 @@ class WorkspaceAttachmentStaging:
             pieces.append("path=%s" % workspace_path)
         return "- " + " ".join(pieces)
 
+    def _prompt_with_manifest(self, text, manifest_lines, *, product_name, empty_if_media=""):
+        message = (text or "").strip()
+        if manifest_lines:
+            manifest = self._attachment_manifest_text(manifest_lines, product_name=product_name)
+            message = ("%s\n\n%s" % (message, manifest)).strip() if message else manifest
+        if not message and empty_if_media:
+            message = empty_if_media
+        return message
+
+    def _parts_with_manifest(self, parts, manifest_lines, *, product_name):
+        if not manifest_lines:
+            return parts
+        manifest_text = self._attachment_manifest_text(manifest_lines, product_name=product_name)
+        if parts and parts[0]["type"] == "text":
+            parts[0]["text"] = ("%s\n\n%s" % (parts[0]["text"], manifest_text)).strip()
+        else:
+            parts.insert(0, {"type": "text", "text": manifest_text})
+        return parts
+
     def _attachment_manifest_text(self, manifest_lines, *, product_name):
         return (
             "Attachments received.\n"

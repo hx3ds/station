@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import uuid
 
 from station import logger
@@ -64,7 +65,9 @@ def load_session_id(storage_dir, acct_id, chat_id):
 
 
 def save_session_id(storage_dir, acct_id, chat_id, session_id, **extra):
-    record = dict(extra)
+    record = load_session_record(storage_dir, acct_id, chat_id)
+    if extra:
+        record.update(extra)
     record["session_id"] = ext_str("chat session_id", session_id)
     if not record["session_id"]:
         raise ExternalError("chat session_id must be non-empty str")
@@ -82,14 +85,10 @@ def clear_session_record(storage_dir, acct_id, chat_id):
 
 
 def clear_chat_history(storage_dir, acct_id, chat_id):
-    clear_session_record(storage_dir, acct_id, chat_id)
-    path = messages_path(storage_dir, acct_id, chat_id)
-    if not os.path.lexists(path):
+    path = chat_dir(storage_dir, acct_id, chat_id)
+    if not os.path.isdir(path):
         return
-    try:
-        os.remove(path)
-    except FileNotFoundError as exc:
-        logger.info("chat history already absent path=%s error=%s", path, exc)
+    shutil.rmtree(path)
 
 
 def _content_text(content):
@@ -221,19 +220,6 @@ def persisted_attachment_records(attachments):
             record["name"] = name
         records.append(record)
     return records
-
-
-def attachments_from_messages(messages):
-    found = []
-    seen = set()
-    for message in messages:
-        for record in message.get("attachments") or []:
-            file_id = record.get("file_id") or ""
-            if not file_id or file_id in seen:
-                continue
-            seen.add(file_id)
-            found.append(record)
-    return found
 
 
 def _message_attachments(data, *, label):
@@ -473,18 +459,6 @@ def _iter_message_files(storage_dir):
             if not os.path.isfile(os.path.join(acct_path, chat_name, MESSAGES_NAME)):
                 continue
             yield acct_name, chat_name
-
-
-def find_message(storage_dir, acct_id, chat_id, message_id):
-    message_id = ext_str("message_id", message_id)
-    if not message_id:
-        return None
-    if not os.path.isfile(messages_path(storage_dir, acct_id, chat_id)):
-        return None
-    for message in load_messages(storage_dir, acct_id, chat_id):
-        if message.get("id") == message_id:
-            return message
-    return None
 
 
 def list_unread_messages(storage_dir):

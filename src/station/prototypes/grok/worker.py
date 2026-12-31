@@ -1,9 +1,11 @@
+import shutil
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from station import logger
 from station.prototypes.boundary import ext_str
 from station.prototypes.bridge_worker import PrototypeBridgeWorker
-from station.prototypes.chat_history import list_started_chats, load_session_record, save_session_id
+from station.prototypes.chat_history import load_session_record, save_session_id
 from station.prototypes.transcript import TurnTranscript, turn_reply_to
 
 from .client import GrokAuthRequired, GrokRpcError, prompt_blocks, stop_reply
@@ -22,28 +24,15 @@ class GrokWorker(PrototypeBridgeWorker):
         return "Grok bridge error: %s" % error
 
     async def _halt_sessions(self):
-        gateway = self._gateway
-        if gateway is None:
-            return
         settings = self._build_settings()
-        for chat in list_started_chats(self.storage_dir):
-            acct_id = chat.get("acct_id") or ""
-            chat_id = chat.get("chat_id") or ""
+
+        async def halt(gateway, acct_id, chat_id):
             session_id = self._load_session_id(acct_id=acct_id, chat_id=chat_id, workspace=settings.workspace_dir)
             if not session_id:
-                continue
-            try:
-                await gateway.cancel(session_id)
-            except Exception as exc:
-                logger.error(
-                    "Grok halt failed model_id=%s acct_id=%s chat_id=%s session_id=%s error=%s",
-                    self.model_id,
-                    acct_id,
-                    chat_id,
-                    session_id,
-                    exc,
-                    exc_info=exc,
-                )
+                return
+            await gateway.cancel(session_id)
+
+        await self._apply_started_chats(halt, fail_label="Grok halt")
 
     async def _enqueue_turn(self, *, message, image_paths, chat_id, acct_id, platform="", chat_type="", reply_with_voice=False, reply_to=""):
         state = await self._get_chat_state(acct_id=acct_id, chat_id=chat_id)
@@ -98,23 +87,10 @@ class GrokWorker(PrototypeBridgeWorker):
                 )
 
     async def _pop_batched_turn(self, *, state):
-        def merge_many(messages):
-            text_parts = []
-            image_paths = []
-            reply_with_voice = False
-            reply_to = ""
-            for index, item in enumerate(messages, start=1):
-                text_parts.append(self._queued_followup_label(index, item.message))
-                image_paths.extend(item.image_paths)
-                reply_with_voice = reply_with_voice or item.reply_with_voice
-                if not reply_to and item.reply_to:
-                    reply_to = item.reply_to
-            return "\n\n".join(text_parts), image_paths, reply_with_voice, reply_to
-
         return await self._pop_batched_items(
             state=state,
             merge_one=lambda message: (message.message, list(message.image_paths), message.reply_with_voice, message.reply_to),
-            merge_many=merge_many,
+            merge_many=lambda messages: self._merge_media_turn(messages, media_of=lambda item: item.image_paths),
         )
 
     def _turn_transcript(self, *, state, chat_id, acct_id):
@@ -243,3 +219,9 @@ class GrokWorker(PrototypeBridgeWorker):
 
     async def _drop_backend_session(self, *, session_id, chat_id, acct_id):
         await self._interrupt_backend(session_id=session_id, chat_id=chat_id, acct_id=acct_id)
+        if not session_id:
+            return
+        settings = self._build_settings()
+        session_dir = Path(settings.grok_home) / ".grok" / "agent-host" / "sessions" / session_id
+        if session_dir.is_dir():
+            shutil.rmtree(session_dir)

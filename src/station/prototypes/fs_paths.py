@@ -19,5 +19,11 @@ def write_atomic(path, content, *, mode=None):
         os.chmod(tmp, mode)
     os.replace(tmp, path)
 
+def abs_fs_root(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    return os.path.realpath(os.path.expanduser(raw))
+
 def model_dir(fs_root, prototype_id, model_id):
     return os.path.join(fs_root, str(prototype_id), "model", str(model_id))

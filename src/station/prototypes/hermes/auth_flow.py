@@ -7,10 +7,12 @@ from station import logger
 from station.errors import ExternalError
 from station.prototypes.boundary import ext_dict, ext_str
 from station.prototypes.device_auth import PrototypeDeviceAuth, copy_commands, copy_span, format_device_login_start, local_llm_auth_reply
+from station.prototypes.gateway_lifecycle import PrototypeGateway
 from station.prototypes.hermes.gateway_client import hermes_child_env
 
 from station.prototypes.model_config import SECRET_DELETE_HINT
 from .config import DEVICE_CODE_PROVIDERS, XAI_PROVIDERS, hermes_home_path
+from .credentials import collect_credentials, drop_save, oauth_cred_id, record_save
 
 CLOUD_API_ENV_KEYS = (
     "OPENAI_API_KEY",
@@ -21,6 +23,7 @@ CLOUD_API_ENV_KEYS = (
     "MISTRAL_API_KEY",
     "GOOGLE_API_KEY",
     "GEMINI_API_KEY",
+    "MINIMAX_API_KEY",
 )
 
 
@@ -70,6 +73,43 @@ def _login_index_map():
 LOGIN_CHOICE_MAP = _login_index_map()
 
 
+def _short_login_failure(detail):
+    text = (detail or "").strip()
+    if not text:
+        return "Hermes login failed"
+    if "Timed out waiting for device authorization" in text or "device_code_timeout" in text:
+        return "The sign-in code expired before it was approved. Finish signing in in the browser, including any CAPTCHA."
+    chosen = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith((
+            "Traceback ",
+            "File ",
+            "During handling",
+            "Starting Hermes",
+            "Portal:",
+            "To continue",
+            "Waiting for approval",
+            "1. Open:",
+            "2. If prompted",
+            "The above exception",
+        )):
+            continue
+        if line[:1] in "~^":
+            continue
+        if any(token in line for token in ("Error:", "Exception:", "Expired:")):
+            chosen = line.split(":", 1)[-1].strip()
+            continue
+        if chosen:
+            break
+        chosen = line
+    if not chosen:
+        return "Hermes login failed"
+    if len(chosen) > 240:
+        chosen = chosen[:240].rstrip()
+    return chosen
+
+
 class HermesAuthFlow(PrototypeDeviceAuth):
     def _init_auth_flow(self):
         self._init_device_auth()
@@ -89,6 +129,8 @@ class HermesAuthFlow(PrototypeDeviceAuth):
     async def _provider_is_ready(self):
         settings = self._launch_settings()
         if settings.uses_local_llm() or self._has_cloud_api_key(settings):
+            return True
+        if collect_credentials(self.storage_dir, keys=getattr(settings, "keys", None) or {}):
             return True
         provider = (settings.provider or "").strip().lower()
         if provider and provider not in DEVICE_CODE_PROVIDERS and provider not in XAI_PROVIDERS:
@@ -123,9 +165,7 @@ class HermesAuthFlow(PrototypeDeviceAuth):
 
     def _login_picker_text(self):
         lines = [
-            "No inference provider is configured.",
-            "",
-            "Hermes supports these device-code logins:",
+            "Choose a sign-in:",
         ]
         for index, option in enumerate(DEVICE_CODE_LOGINS, start=1):
             lines.append("%d. %s — %s" % (index, option.label, copy_span("/login %s" % option.id)))
@@ -133,6 +173,7 @@ class HermesAuthFlow(PrototypeDeviceAuth):
             [
                 "",
                 "Choose a provider to sign in, or send %s <api_key>." % copy_span("/key"),
+                "If the key does not show its provider, send %s <provider> <api_key>." % copy_span("/key"),
                 "Commands: %s" % copy_commands("/login · /logout · /key · /model · /provider"),
                 SECRET_DELETE_HINT,
             ]
@@ -155,7 +196,7 @@ class HermesAuthFlow(PrototypeDeviceAuth):
 
     async def _before_teardown_gateway(self):
         await self._cancel_device_auth()
-        await super()._before_teardown_gateway()
+        await PrototypeGateway._before_teardown_gateway(self)
 
     async def _reload_gateway_after_login(self):
         await self._restart_gateway()
@@ -169,6 +210,68 @@ class HermesAuthFlow(PrototypeDeviceAuth):
             platform=platform,
             chat_type=chat_type,
             keyboard=self._login_picker_keyboard())
+
+    def _usage_targets(self, args):
+        raw = (args or "").strip().lower()
+        if not raw:
+            return list(DEVICE_CODE_LOGINS)
+        option = LOGIN_CHOICE_MAP.get(raw)
+        if option is None:
+            return None
+        return [option]
+
+    async def _handle_usage_command(self, *, args="", chat_id, acct_id, reply_to=None, platform="", chat_type=""):
+        targets = self._usage_targets(args)
+        if targets is None:
+            await self.send_outbound(
+                text="Send %s for every signed-in device login, or %s, %s, %s, %s." % (
+                    copy_span("/usage"),
+                    copy_span("/usage nous"),
+                    copy_span("/usage openai-codex"),
+                    copy_span("/usage minimax"),
+                    copy_span("/usage xai"),
+                ),
+                chat_id=chat_id,
+                acct_id=acct_id,
+                reply_to=reply_to,
+                platform=platform,
+                chat_type=chat_type)
+            return
+        sections = []
+        signed_in = False
+        for option in targets:
+            try:
+                result = await self._run_provider_auth("usage", option.provider)
+            except Exception:
+                logger.exception("Hermes usage failed provider=%s", option.provider)
+                sections.append("%s\nCould not read usage." % option.label)
+                continue
+            if result.get("logged_in") is not True:
+                if len(targets) == 1:
+                    sections.append("%s\nNot signed in." % option.label)
+                continue
+            signed_in = True
+            lines = result.get("lines")
+            if type(lines) is not list:
+                lines = []
+            lines = [line.strip() for line in lines if type(line) is str and line.strip()]
+            error = result.get("error")
+            if not lines and type(error) is str and error.strip():
+                lines = ["Could not read usage (%s)." % error.strip()]
+            if not lines:
+                lines = ["No usage reported."]
+            sections.append("%s\n%s" % (option.label, "\n".join(lines)))
+        if not sections and not signed_in:
+            text = "No device login is signed in. Send %s to choose one." % copy_span("/login")
+        else:
+            text = "\n\n".join(sections)
+        await self.send_outbound(
+            text=text,
+            chat_id=chat_id,
+            acct_id=acct_id,
+            reply_to=reply_to,
+            platform=platform,
+            chat_type=chat_type)
 
     async def _handle_auth_command(self, *, cmd, args="", chat_id, acct_id, reply_to=None, platform="", chat_type=""):
         settings = self._launch_settings()
@@ -197,8 +300,6 @@ class HermesAuthFlow(PrototypeDeviceAuth):
             )
             return
         choice = self._resolve_device_login_choice(args)
-        if choice is None and not (args or "").strip():
-            choice = self._default_login_option(settings)
         if choice is None:
             await self._send_login_picker(
                 chat_id=chat_id,
@@ -235,11 +336,38 @@ class HermesAuthFlow(PrototypeDeviceAuth):
 
     async def _logout(self, *, chat_id, acct_id, reply_to=None, platform="", chat_type=""):
         await self._cancel_device_auth(acct_id=acct_id)
-        await self._run_provider_auth("clear", self._launch_settings().gateway_provider())
+        current = self._launch_settings().gateway_provider()
+        oauth_for_chat = {
+            "xai": "xai-oauth",
+            "openai": "openai-codex",
+            "minimax": "minimax-oauth",
+        }.get(current, current)
+        if oauth_for_chat in DEVICE_CODE_PROVIDERS:
+            await self._run_provider_auth("clear", oauth_for_chat)
+            drop_save(self.storage_dir, oauth_cred_id(oauth_for_chat))
+        else:
+            await self._run_provider_auth("clear", current)
+            drop_save(self.storage_dir, oauth_cred_id(current))
         self._strip_saved_provider()
         self._settings = None
-        self._provider_ready = False
+        remaining = collect_credentials(self.storage_dir, keys=getattr(self._launch_settings(), "keys", None) or {})
+        self._provider_ready = bool(remaining)
         logger.info("Hermes device login removed acct_id=%s", acct_id)
+        if remaining:
+            try:
+                await self._reload_gateway_after_login()
+            except Exception:
+                logger.exception("Hermes gateway restart after logout failed acct_id=%s", acct_id)
+            nxt = remaining[0]
+            await self.send_outbound(
+                text="Signed out of the current Hermes login. Using %s next." % (nxt.get("chat_provider") or nxt.get("provider")),
+                chat_id=chat_id,
+                acct_id=acct_id,
+                reply_to=reply_to,
+                platform=platform,
+                chat_type=chat_type,
+            )
+            return
         await self.send_outbound(
             text="Signed out of Hermes device login. Send %s to choose a provider." % copy_span("/login"),
             chat_id=chat_id,
@@ -343,7 +471,7 @@ class HermesAuthFlow(PrototypeDeviceAuth):
             if proc.returncode is None:
                 proc.kill()
             detail = stderr.decode("utf-8", "replace").strip()
-            raise RuntimeError(detail or "Hermes login did not start")
+            raise RuntimeError(_short_login_failure(detail) if detail else "Hermes login did not start")
         pending = json.loads(line.decode("utf-8", "replace"))
         pending = ext_dict("Hermes login", pending)
         pending["_proc"] = proc
@@ -360,7 +488,7 @@ class HermesAuthFlow(PrototypeDeviceAuth):
                 proc.kill()
         if proc.returncode != 0:
             detail = stderr.decode("utf-8", "replace").strip() or stdout.decode("utf-8", "replace").strip()
-            raise RuntimeError(detail or "Hermes login failed")
+            raise RuntimeError(_short_login_failure(detail))
         lines = stdout.decode("utf-8", "replace").strip().splitlines()
         if not lines:
             return {}
@@ -376,10 +504,12 @@ class HermesAuthFlow(PrototypeDeviceAuth):
             return await self._finish_provider_login_process(pending)
 
         async def on_success(result):
-            model = ext_str("model", result.get("model"))
+            model = ext_str("model", result.get("model")).strip()
             settings = self._launch_settings()
             settings.provider = option.provider
-            settings.model = model or settings.model
+            if model and not (settings.model or "").strip():
+                settings.model = model
+            record_save(self.storage_dir, oauth_cred_id(option.provider))
             self._write_hermes_config(hermes_home=self._hermes_home_path(), settings=settings)
             self._settings = None
             self._provider_ready = True
@@ -392,9 +522,10 @@ class HermesAuthFlow(PrototypeDeviceAuth):
                     acct_id,
                 )
             if chat_id:
+                shown = (settings.model or "").strip()
                 text = "Signed in to %s. Send a message to start." % option.label
-                if model:
-                    text = "Signed in to %s (%s). Send a message to start." % (option.label, model)
+                if shown:
+                    text = "Signed in to %s (%s). Send a message to start." % (option.label, shown)
                 await self.send_outbound(
                     text=text,
                     chat_id=chat_id,

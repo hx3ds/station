@@ -4,7 +4,6 @@ import os
 import shutil
 from contextlib import contextmanager
 from station import instant
-from station.database.consul_state import fetch_and_apply_model
 from station.conductor.db_mixin import LocalConductorDatabaseMixin
 from station.database import AsyncDatabase
 from station.database.request_dedupe import run_in_db_executor, shared_dedupe_cache
@@ -39,6 +38,12 @@ def _clear_directory(path: str) -> None:
     for name in os.listdir(path):
         _remove_path(os.path.join(path, name))
 
+def ensure_sqlite_parent(db_path: str) -> None:
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
 def wipe_station_runtime_data(*, db_path: str, fs_root: str) -> None:
     logger.info(
         "wipe_on_restart db=%s fs=%s",
@@ -54,9 +59,10 @@ def wipe_station_runtime_data(*, db_path: str, fs_root: str) -> None:
     _clear_directory(fs_root)
 
 class Database(LocalConductorDatabaseMixin, AsyncDatabase):
-    def __init__(self, db_path="prototype.db", *, enable_local_conductor: bool = False):
+    def __init__(self, db_path="db/station.db", *, enable_local_conductor: bool = False):
         self.db_path = db_path
         self.enable_local_conductor = enable_local_conductor
+        ensure_sqlite_parent(db_path)
         self._init_db()
 
     @contextmanager
@@ -546,12 +552,6 @@ class Database(LocalConductorDatabaseMixin, AsyncDatabase):
             return {"ok": True, "reason": "", "global": updated_global, "user": updated_user}
 
         return await run_in_db_executor(_apply)
-
-    async def get_or_fetch_model(self, model_id, session, consul_url, token):
-        model = await self.get_model(model_id)
-        if model:
-            return model
-        return await fetch_and_apply_model(self, model_id, session, consul_url, token)
 
     async def ensure_model_lock(self, app, model_id: str) -> bool:
         return True
