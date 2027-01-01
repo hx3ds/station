@@ -64,6 +64,10 @@ RUNTIME_ATTRS = (
 
 LIVE_SERVER_ATTRS = (
     "isolate_after",
+    "precheck_cooldown_seconds",
+    "model_supervise_interval_seconds",
+    "model_restart_backoff_seconds",
+    "model_restart_backoff_cap_seconds",
     "outbound_retry_attempts",
     "outbound_retry_base_seconds",
     "outbound_circuit_failures",

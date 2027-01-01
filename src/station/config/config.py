@@ -92,6 +92,10 @@ class ServerConfig:
     outbound_concurrency: int = 0
     listen_backlog: int = 4096
     isolate_after: int = 3
+    precheck_cooldown_seconds: float = 30.0
+    model_supervise_interval_seconds: float = 5.0
+    model_restart_backoff_seconds: float = 5.0
+    model_restart_backoff_cap_seconds: float = 60.0
     outbound_retry_attempts: int = 3
     outbound_retry_base_seconds: float = 0.5
     outbound_circuit_failures: int = 5
@@ -332,6 +336,19 @@ class Config:
         if isolate_after <= 0:
             raise ExternalError("STATION_INSTANCE_ISOLATE_AFTER must be > 0")
 
+        precheck_cooldown_seconds = self._get_float("STATION_PRECHECK_COOLDOWN_SECONDS", 30.0)
+        if precheck_cooldown_seconds <= 0:
+            raise ExternalError("STATION_PRECHECK_COOLDOWN_SECONDS must be > 0")
+        model_supervise_interval_seconds = self._get_float("STATION_MODEL_SUPERVISE_INTERVAL_SECONDS", 5.0)
+        if model_supervise_interval_seconds <= 0:
+            raise ExternalError("STATION_MODEL_SUPERVISE_INTERVAL_SECONDS must be > 0")
+        model_restart_backoff_seconds = self._get_float("STATION_MODEL_RESTART_BACKOFF_SECONDS", 5.0)
+        if model_restart_backoff_seconds <= 0:
+            raise ExternalError("STATION_MODEL_RESTART_BACKOFF_SECONDS must be > 0")
+        model_restart_backoff_cap_seconds = self._get_float("STATION_MODEL_RESTART_BACKOFF_CAP_SECONDS", 60.0)
+        if model_restart_backoff_cap_seconds < model_restart_backoff_seconds:
+            raise ExternalError("STATION_MODEL_RESTART_BACKOFF_CAP_SECONDS must be >= STATION_MODEL_RESTART_BACKOFF_SECONDS")
+
         outbound_retry_attempts = self._get_int("STATION_OUTBOUND_RETRY_ATTEMPTS", 3)
         if outbound_retry_attempts < 0:
             raise ExternalError("STATION_OUTBOUND_RETRY_ATTEMPTS must be >= 0")
@@ -402,6 +419,10 @@ class Config:
             outbound_concurrency=outbound_concurrency,
             listen_backlog=listen_backlog,
             isolate_after=isolate_after,
+            precheck_cooldown_seconds=precheck_cooldown_seconds,
+            model_supervise_interval_seconds=model_supervise_interval_seconds,
+            model_restart_backoff_seconds=model_restart_backoff_seconds,
+            model_restart_backoff_cap_seconds=model_restart_backoff_cap_seconds,
             outbound_retry_attempts=outbound_retry_attempts,
             outbound_retry_base_seconds=outbound_retry_base_seconds,
             outbound_circuit_failures=outbound_circuit_failures,

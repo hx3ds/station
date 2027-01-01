@@ -107,6 +107,20 @@ class Prototype(PrototypeCli, PrototypeCommands, PrototypeAttachments, Prototype
         if self._model_process_down():
             raise RuntimeError("model process is still down")
 
+    async def _supervise_runtime(self):
+        if not getattr(self, "_started", False):
+            return
+        await self._ensure_inbound_alive()
+        if self._availability_is_down():
+            await self._restore_availability()
+        if self._model_process_down():
+            logger.error("model supervisor recovering model_id=%s", self.model_id)
+            await self._restart_runtime()
+            await self._ensure_inbound_alive()
+            await self._restore_availability()
+            if self._model_process_down():
+                raise RuntimeError("model process is still down")
+
     def _launch_settings(self):
         if self._settings is not None:
             return self._settings

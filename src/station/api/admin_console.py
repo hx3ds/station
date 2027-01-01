@@ -4,7 +4,7 @@ from aiohttp import web
 
 from station import hopmetrics, logger
 from station.api.http import log_caught
-from station.api.instances import isolate_instance
+from station.api.instances import instance_health, isolate_instance
 from station.api.token import _require_admin
 from station.errors import ExternalError
 
@@ -50,10 +50,13 @@ async def _live_instances(app):
     async with app["instance_lock"]:
         live = {}
         for model_id, instance in app["instances"].items():
+            health = instance_health(instance)
             live[str(model_id)] = {
-                "started": bool(getattr(instance, "_started", False)),
+                "started": bool(health["started"]),
                 "pending": _int(getattr(instance, "_pending_count", 0)),
                 "prototype_id": getattr(instance, "prototype_id", None),
+                "status": health["status"],
+                "process_down": bool(health["process_down"]),
             }
         runtime = {}
         for model_id, state in app["instance_runtime"].items():
@@ -102,6 +105,8 @@ def _model_row(row, live, runtime, registry):
         "loaded": state is not None,
         "started": bool(state and state["started"]),
         "pending": 0 if state is None else state["pending"],
+        "status": "" if state is None else state.get("status") or "",
+        "process_down": bool(state and state.get("process_down")),
         "unexpected": runtime.get(model_id, 0),
         "account_count": len(accts) if isinstance(accts, list) else 0,
     }

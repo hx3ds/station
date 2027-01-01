@@ -46,7 +46,7 @@ def _uncaught_signal(request, error):
 
 from .context import request_id_var
 
-_PROBE_PATHS = frozenset({"/healthz", "/metrics"})
+_PROBE_PATHS = frozenset({"/healthz", "/readyz", "/metrics"})
 _VALID_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 _VENDOR_LOGGERS = ("aiohttp.access", "aiohttp.server", "httpx", "urllib3", "aioice", "aiortc")
 _HOT_PREFIXES = ("/reception/", "/event/")

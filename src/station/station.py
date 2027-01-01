@@ -134,11 +134,28 @@ class Station:
         return web.json_response(
             {
                 "ok": True,
+                "live": True,
                 "ready": True,
                 "needs_manual": self.app["needs_manual"],
                 "prototype_ids": registry.prototype_ids,
             }
         )
+
+    async def handle_ready(self, request):
+        from station.api.instances import models_health
+
+        registry = self.app["tenants"]
+        needs_manual = bool(self.app.get("needs_manual"))
+        ready = (not needs_manual) and self.db is not None
+        models = models_health(self.app)
+        body = {
+            "ok": ready,
+            "ready": ready,
+            "needs_manual": needs_manual,
+            "prototype_ids": registry.prototype_ids,
+            "models": models,
+        }
+        return web.json_response(body, status=200 if ready else 503)
 
     async def _fetch_prototype_with_retry(self, session, consul_url, token):
         last = None
@@ -187,11 +204,15 @@ class Station:
             await poller_gen.asend(None)
             app["_local_conductor_poller"] = poller_gen
 
+        from station.api.supervisor import start_model_supervisor, stop_model_supervisor
+
         try:
+            await start_model_supervisor(app)
             self.logger.info("station initialized")
             yield
         finally:
             self.logger.info("station stopping")
+            await self._cleanup("cleanup model supervisor", stop_model_supervisor(app))
             for instance in list(app["instances"].values()):
                 await self._cleanup("cleanup instance stop", instance.stop())
 
@@ -383,6 +404,7 @@ class Station:
             Routes(self.app)
             setup_recorder_routes(self.app)
             self.app.router.add_get("/healthz", self.handle_health)
+            self.app.router.add_get("/readyz", self.handle_ready)
             register_send_route(self.app)
             if self.config.station_app:
                 mount_station_app(self.app)
